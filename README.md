@@ -22,6 +22,12 @@ paridade que o Rust precisa reproduzir.
 
 Status ao vivo: [docs/frentes/STATUS.md](docs/frentes/STATUS.md).
 
+## Repositório
+
+GitHub: https://github.com/brunoandersonlidera/AUTOTRADE (branch `main`). O histórico começa no
+commit da linha de base do robô Python. Segredos nunca vão para o repositório: `.env`, `estado/`,
+`logs/`, `dados/`, `.venv/` e `target/` estão no `.gitignore`.
+
 ## Uso
 
 ### Rust (à medida que as frentes forem entregues)
