@@ -1,0 +1,3 @@
+# unwrap/expect são proibidos fora de testes (workspace.lints); em testes são permitidos.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

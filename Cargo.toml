@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dominio",
+    "crates/indicadores",
+    "crates/estrategia",
+    "crates/risco",
+    "crates/backtest",
+    "crates/exchange",
+    "crates/binance",
+    "crates/armazenamento",
+    "crates/motor",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "LicenseRef-Proprietario"
+publish = false
+
+[workspace.dependencies]
+# crates internos (grafo da SPEC-005)
+autotrade-dominio = { path = "crates/dominio" }
+autotrade-indicadores = { path = "crates/indicadores" }
+autotrade-estrategia = { path = "crates/estrategia" }
+autotrade-risco = { path = "crates/risco" }
+autotrade-backtest = { path = "crates/backtest" }
+autotrade-exchange = { path = "crates/exchange" }
+autotrade-binance = { path = "crates/binance" }
+autotrade-armazenamento = { path = "crates/armazenamento" }
+autotrade-motor = { path = "crates/motor" }
+
+# externos — versões conferidas no crates.io em 29/12/2026
+rust_decimal = { version = "1.43", features = ["serde-str"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+thiserror = "2.0"
+anyhow = "1.0"
+hmac = "0.13"
+sha2 = "0.11"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+csv = "1.4"
+# só testes
+wiremock = "0.6"
+proptest = "1.12"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# CLAUDE.md / frentes-rust: sem unwrap()/expect() fora de testes (liberado em testes por clippy.toml)
+unwrap_used = "warn"
+expect_used = "warn"
+
+[workspace.lints.cargo]
+# Dependências externas fixadas na R0.D2 antes de os crates usarem (frentes-rust, R0.D2).
+# Voltar para o padrão ("warn") no fechamento (R9), quando todas estiverem em uso ou removidas.
+unused_workspace_dependencies = "allow"

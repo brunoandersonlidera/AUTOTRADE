@@ -1,0 +1,13 @@
+[package]
+name = "autotrade-risco"
+description = "Tamanho de posição, stop, limites e reserva"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
