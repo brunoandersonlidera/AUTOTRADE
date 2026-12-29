@@ -16,3 +16,7 @@ __pycache__/
 
 # pacote de skills (binário)
 Lidera-Auto-Trade-Skills.zip
+# rust
+target/
+# cópias de segurança do instalador do Claude Code
+.claude/**/*.bak

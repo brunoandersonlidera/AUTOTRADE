@@ -5,7 +5,14 @@
       "Read(./.env.*)",
       "Bash(python main.py real:*)",
       "Bash(py main.py real:*)",
-      "Bash(py -3 main.py real:*)"
+      "Bash(py -3 main.py real:*)",
+      "Bash(python referencia/python/main.py real:*)",
+      "Bash(py referencia/python/main.py real:*)",
+      "Bash(py -3 referencia/python/main.py real:*)",
+      "Bash(.venv/Scripts/python.exe referencia/python/main.py real:*)",
+      "Bash(../../.venv/Scripts/python.exe main.py real:*)",
+      "Bash(cargo run -p autotrade -- real:*)",
+      "Bash(autotrade real:*)"
     ]
   }
 }
