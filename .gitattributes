@@ -1,0 +1,2 @@
+# arquivos de paridade: bytes exatos, sem conversão de fim de linha
+testdata/** -text
