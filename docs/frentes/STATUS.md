@@ -18,6 +18,7 @@ nasce em Rust. Arquitetura: [SPEC-005](../../specs/SPEC-005-arquitetura-rust.md)
 | R7 | Motor ao vivo: paper, fills, conciliação, CLI `paper`/`real` | **A** / D | aguardando R6 | — |
 | R8 | Futuros USDⓈ-M | — | aguardando R7 | — |
 | R9 | Fechamento e documentação | — | aguardando R8 | — |
+| G0 | Publicar no GitHub (público, MIT) | — | **EM REVISÃO** — bloqueado: remoto SHA-256 × local SHA-1 (ver entrega G0.D1) | — |
 
 Estados: A FAZER · EM ANDAMENTO · EM REVISÃO · AJUSTAR · APROVADO.
 O dev muda para EM ANDAMENTO / EM REVISÃO; só o revisor marca APROVADO ou AJUSTAR.
