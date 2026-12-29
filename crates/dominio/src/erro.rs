@@ -13,6 +13,8 @@ pub enum ErroDominio {
     PosicaoInvalida(&'static str),
     #[error("intenção inválida: {0}")]
     IntencaoInvalida(&'static str),
+    #[error("configuração inválida: {0}")]
+    ConfigInvalida(String),
     #[error("transição de ordem inválida: {de} -> {para}")]
     TransicaoInvalida { de: EstadoOrdem, para: EstadoOrdem },
 }

@@ -4,6 +4,8 @@
 //! Estados de ordem e transições permitidas: SPEC-003.
 
 mod candle;
+pub mod config;
+mod credenciais;
 mod erro;
 mod mercado;
 mod ordem;
@@ -11,6 +13,8 @@ mod posicao;
 mod sinal;
 
 pub use candle::Candle;
+pub use config::Config;
+pub use credenciais::{Credenciais, Segredo};
 pub use erro::ErroDominio;
 pub use mercado::{Ambiente, Lado, LadoOrdem, Mercado, Simbolo};
 pub use ordem::{

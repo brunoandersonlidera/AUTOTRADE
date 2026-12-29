@@ -1,0 +1,710 @@
+//! Configuração (`config/autotrade.toml`). Mesmos campos e defaults do `config.yaml` da
+//! referência Python; validações de `referencia/python/robo/config.py` e algumas a mais
+//! (listadas na entrega R1.D2).
+//!
+//! Este módulo não lê arquivos: recebe o texto. Chaves da API NUNCA ficam aqui (ver
+//! [`crate::Credenciais`]); campo desconhecido no TOML é erro, e a mensagem de erro não
+//! reproduz o trecho do arquivo.
+
+use std::fmt;
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Deserializer};
+
+use crate::{ErroDominio, Mercado, Simbolo};
+
+/// Pares operados: `"auto"` (os N de maior volume) ou uma lista.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pares {
+    Auto,
+    Lista(Vec<Simbolo>),
+}
+
+impl<'de> Deserialize<'de> for Pares {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Bruto {
+            Texto(String),
+            Lista(Vec<String>),
+        }
+        match Bruto::deserialize(d)? {
+            Bruto::Texto(t) if t == "auto" => Ok(Pares::Auto),
+            Bruto::Texto(t) => Err(serde::de::Error::custom(format!(
+                "pares deve ser \"auto\" ou uma lista, veio {t:?}"
+            ))),
+            Bruto::Lista(l) => {
+                let mut v = Vec::with_capacity(l.len());
+                for s in l {
+                    v.push(s.parse::<Simbolo>().map_err(serde::de::Error::custom)?);
+                }
+                Ok(Pares::Lista(v))
+            }
+        }
+    }
+}
+
+/// Tempo gráfico. Aceita os intervalos de duração fixa da Binance (o `1M` não é aceito).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeframe {
+    texto: &'static str,
+    segundos: u32,
+}
+
+const TIMEFRAMES: [(&str, u32); 14] = [
+    ("1m", 60),
+    ("3m", 180),
+    ("5m", 300),
+    ("15m", 900),
+    ("30m", 1_800),
+    ("1h", 3_600),
+    ("2h", 7_200),
+    ("4h", 14_400),
+    ("6h", 21_600),
+    ("8h", 28_800),
+    ("12h", 43_200),
+    ("1d", 86_400),
+    ("3d", 259_200),
+    ("1w", 604_800),
+];
+
+impl Timeframe {
+    pub fn novo(s: &str) -> Result<Self, ErroDominio> {
+        TIMEFRAMES
+            .iter()
+            .find(|(t, _)| *t == s)
+            .map(|&(texto, segundos)| Timeframe { texto, segundos })
+            .ok_or_else(|| ErroDominio::ValorInvalido(format!("timeframe não suportado: {s:?}")))
+    }
+    pub fn segundos(self) -> u32 {
+        self.segundos
+    }
+    pub fn duracao(self) -> chrono::Duration {
+        chrono::Duration::seconds(i64::from(self.segundos))
+    }
+    pub fn como_str(self) -> &'static str {
+        self.texto
+    }
+}
+
+impl fmt::Display for Timeframe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.texto)
+    }
+}
+
+impl<'de> Deserialize<'de> for Timeframe {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Timeframe::novo(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Modo de margem em futuros (mesmo texto do Python/Binance).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModoMargem {
+    Isolated,
+    Cross,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConfigEstrategia {
+    pub ema_rapida: u32,
+    pub ema_lenta: u32,
+    pub filtro_tendencia: bool,
+    pub ema_tendencia: u32,
+}
+
+impl Default for ConfigEstrategia {
+    fn default() -> Self {
+        ConfigEstrategia {
+            ema_rapida: 9,
+            ema_lenta: 21,
+            filtro_tendencia: false,
+            ema_tendencia: 200,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConfigRisco {
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    pub risco_por_operacao_pct: Decimal,
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    pub stop_loss_pct: Decimal,
+    /// Ausente = sai só no cruzamento contrário (no YAML: `null`).
+    #[serde(deserialize_with = "decimal_toml::opcional")]
+    pub take_profit_pct: Option<Decimal>,
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    pub max_alocacao_por_posicao_pct: Decimal,
+    pub max_posicoes_abertas: u32,
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    pub perda_diaria_max_pct: Decimal,
+}
+
+impl Default for ConfigRisco {
+    fn default() -> Self {
+        ConfigRisco {
+            risco_por_operacao_pct: Decimal::new(10, 1),
+            stop_loss_pct: Decimal::new(30, 1),
+            take_profit_pct: None,
+            max_alocacao_por_posicao_pct: Decimal::new(25, 0),
+            max_posicoes_abertas: 5,
+            perda_diaria_max_pct: Decimal::new(50, 1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConfigFuturos {
+    pub alavancagem: u32,
+    pub modo_margem: ModoMargem,
+    pub stop_na_corretora: bool,
+}
+
+impl Default for ConfigFuturos {
+    fn default() -> Self {
+        ConfigFuturos {
+            alavancagem: 2,
+            modo_margem: ModoMargem::Isolated,
+            stop_na_corretora: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConfigCustos {
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    pub taxa_spot_pct: Decimal,
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    pub taxa_futuros_pct: Decimal,
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    pub slippage_pct: Decimal,
+}
+
+impl Default for ConfigCustos {
+    fn default() -> Self {
+        ConfigCustos {
+            taxa_spot_pct: Decimal::new(10, 2),
+            taxa_futuros_pct: Decimal::new(5, 2),
+            slippage_pct: Decimal::new(5, 2),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConfigBacktest {
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    pub capital_inicial: Decimal,
+    pub dias: u32,
+}
+
+impl Default for ConfigBacktest {
+    fn default() -> Self {
+        ConfigBacktest {
+            capital_inicial: Decimal::new(1000, 0),
+            dias: 180,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConfigPaper {
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    pub capital_inicial: Decimal,
+    pub intervalo_segundos: u32,
+}
+
+impl Default for ConfigPaper {
+    fn default() -> Self {
+        ConfigPaper {
+            capital_inicial: Decimal::new(1000, 0),
+            intervalo_segundos: 60,
+        }
+    }
+}
+
+/// Configuração completa. Campo ausente = default do `config.yaml` da referência.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    pub mercado: Mercado,
+    pub pares: Pares,
+    pub auto_top_n: u32,
+    pub moeda_cotacao: String,
+    pub timeframe: Timeframe,
+    pub estrategia: ConfigEstrategia,
+    pub risco: ConfigRisco,
+    pub futuros: ConfigFuturos,
+    pub custos: ConfigCustos,
+    pub backtest: ConfigBacktest,
+    pub paper: ConfigPaper,
+    /// `true` = conta demo/testnet. Padrão do projeto; não mudar o default.
+    pub testnet: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            mercado: Mercado::Spot,
+            pares: Pares::Auto,
+            auto_top_n: 15,
+            moeda_cotacao: "USDT".to_owned(),
+            timeframe: Timeframe {
+                texto: "1h",
+                segundos: 3_600,
+            },
+            estrategia: ConfigEstrategia::default(),
+            risco: ConfigRisco::default(),
+            futuros: ConfigFuturos::default(),
+            custos: ConfigCustos::default(),
+            backtest: ConfigBacktest::default(),
+            paper: ConfigPaper::default(),
+            testnet: true,
+        }
+    }
+}
+
+fn erro(msg: impl Into<String>) -> ErroDominio {
+    ErroDominio::ConfigInvalida(msg.into())
+}
+
+fn pct_entre(nome: &str, v: Decimal, min_exclusivo: bool, max: Decimal) -> Result<(), ErroDominio> {
+    let min_ok = if min_exclusivo {
+        v > Decimal::ZERO
+    } else {
+        v >= Decimal::ZERO
+    };
+    if min_ok && v <= max {
+        Ok(())
+    } else {
+        let abre = if min_exclusivo { "(0" } else { "[0" };
+        Err(erro(format!(
+            "{nome} deve estar em {abre}, {max}], veio {v}"
+        )))
+    }
+}
+
+impl Config {
+    /// Lê e valida o texto TOML. Em erro de sintaxe/tipo, a mensagem traz só a linha e o
+    /// motivo, nunca o conteúdo da linha.
+    pub fn de_toml(texto: &str) -> Result<Self, ErroDominio> {
+        let cfg: Config = toml::from_str(texto).map_err(|e| {
+            let linha = e
+                .span()
+                .map(|s| texto[..s.start.min(texto.len())].matches('\n').count() + 1);
+            match linha {
+                Some(l) => erro(format!("linha {l}: {}", e.message())),
+                None => erro(e.message().to_owned()),
+            }
+        })?;
+        cfg.validar()?;
+        Ok(cfg)
+    }
+
+    /// Validações. As quatro primeiras são as de `robo/config.py`.
+    pub fn validar(&self) -> Result<(), ErroDominio> {
+        let e = &self.estrategia;
+        if e.ema_rapida >= e.ema_lenta {
+            return Err(erro("ema_rapida deve ser menor que ema_lenta"));
+        }
+        if self.risco.stop_loss_pct <= Decimal::ZERO {
+            return Err(erro("stop_loss_pct deve ser maior que zero"));
+        }
+        // No Python só é conferida com mercado = futuros; aqui sempre (o --mercado da CLI pode
+        // trocar o mercado depois da leitura).
+        if !(1..=125).contains(&self.futuros.alavancagem) {
+            return Err(erro("alavancagem inválida (1 a 125)"));
+        }
+        // (mercado válido: garantido pelo tipo `Mercado` na leitura)
+
+        // --- a mais que o Python ---
+        if e.ema_rapida == 0 || e.ema_tendencia == 0 {
+            return Err(erro("períodos de EMA devem ser maiores que zero"));
+        }
+        let cem = Decimal::ONE_HUNDRED;
+        let r = &self.risco;
+        pct_entre(
+            "risco_por_operacao_pct",
+            r.risco_por_operacao_pct,
+            true,
+            cem,
+        )?;
+        pct_entre("stop_loss_pct", r.stop_loss_pct, true, cem)?;
+        if let Some(tp) = r.take_profit_pct
+            && tp <= Decimal::ZERO
+        {
+            return Err(erro(
+                "take_profit_pct deve ser maior que zero (omita o campo para não usar alvo)",
+            ));
+        }
+        pct_entre(
+            "max_alocacao_por_posicao_pct",
+            r.max_alocacao_por_posicao_pct,
+            true,
+            cem,
+        )?;
+        pct_entre("perda_diaria_max_pct", r.perda_diaria_max_pct, true, cem)?;
+        if r.max_posicoes_abertas == 0 {
+            return Err(erro("max_posicoes_abertas deve ser pelo menos 1"));
+        }
+        let c = &self.custos;
+        pct_entre("taxa_spot_pct", c.taxa_spot_pct, false, cem)?;
+        pct_entre("taxa_futuros_pct", c.taxa_futuros_pct, false, cem)?;
+        pct_entre("slippage_pct", c.slippage_pct, false, cem)?;
+        if self.backtest.capital_inicial <= Decimal::ZERO
+            || self.paper.capital_inicial <= Decimal::ZERO
+        {
+            return Err(erro("capital_inicial deve ser maior que zero"));
+        }
+        if self.paper.intervalo_segundos == 0 {
+            return Err(erro("intervalo_segundos deve ser pelo menos 1"));
+        }
+        if matches!(self.pares, Pares::Auto) && self.auto_top_n == 0 {
+            return Err(erro("auto_top_n deve ser pelo menos 1"));
+        }
+        if let Pares::Lista(l) = &self.pares {
+            if l.is_empty() {
+                return Err(erro("lista de pares vazia"));
+            }
+            if let Some(s) = l.iter().find(|s| s.cotacao() != self.moeda_cotacao) {
+                return Err(erro(format!(
+                    "par {s} não é cotado em {}",
+                    self.moeda_cotacao
+                )));
+            }
+        }
+        Simbolo::novo("X", &self.moeda_cotacao)
+            .map_err(|_| erro(format!("moeda_cotacao inválida: {:?}", self.moeda_cotacao)))?;
+        Ok(())
+    }
+
+    /// Taxa por lado como fração (ex.: 0,10 % → 0,001), conforme o mercado.
+    pub fn taxa(&self) -> Decimal {
+        let pct = match self.mercado {
+            Mercado::Futuros => self.custos.taxa_futuros_pct,
+            Mercado::Spot => self.custos.taxa_spot_pct,
+        };
+        pct / Decimal::ONE_HUNDRED
+    }
+
+    /// Alavancagem efetiva: a configurada em futuros, 1 no spot.
+    pub fn alavancagem(&self) -> Decimal {
+        match self.mercado {
+            Mercado::Futuros => Decimal::from(self.futuros.alavancagem),
+            Mercado::Spot => Decimal::ONE,
+        }
+    }
+}
+
+/// Decimais escritos no TOML como número (`1.0`, `1000`) ou texto (`"0.10"`).
+/// Floats viram texto pelo `Display` do f64 (menor texto que volta ao mesmo valor), então
+/// `0.1` vira exatamente `0.1`.
+mod decimal_toml {
+    use std::fmt;
+    use std::str::FromStr;
+
+    use rust_decimal::Decimal;
+    use serde::Deserializer;
+    use serde::de::{self, Visitor};
+
+    struct V;
+
+    impl Visitor<'_> for V {
+        type Value = Decimal;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("um número decimal")
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Decimal, E> {
+            Ok(Decimal::from(v))
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Decimal, E> {
+            Ok(Decimal::from(v))
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Decimal, E> {
+            if !v.is_finite() {
+                return Err(E::custom("número não finito"));
+            }
+            Decimal::from_str(&v.to_string()).map_err(|_| E::custom("número fora da faixa"))
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Decimal, E> {
+            Decimal::from_str(v).map_err(|_| E::custom("texto não é um número decimal"))
+        }
+    }
+
+    pub fn exigido<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
+        d.deserialize_any(V)
+    }
+
+    pub fn opcional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Decimal>, D::Error> {
+        d.deserialize_any(V).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::str::FromStr;
+
+    fn raiz() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn com(trecho: &str) -> Result<Config, ErroDominio> {
+        Config::de_toml(trecho)
+    }
+
+    #[test]
+    fn arquivo_do_projeto_e_igual_aos_defaults() {
+        let texto = std::fs::read_to_string(raiz().join("config/autotrade.toml")).unwrap();
+        assert_eq!(Config::de_toml(&texto).unwrap(), Config::default());
+        assert_eq!(
+            Config::de_toml("").unwrap(),
+            Config::default(),
+            "TOML vazio = defaults"
+        );
+    }
+
+    /// Lê os escalares do config.yaml da referência (arquivo plano, 2 níveis) sem depender de
+    /// biblioteca YAML.
+    fn escalares_yaml() -> BTreeMap<String, String> {
+        let texto = std::fs::read_to_string(raiz().join("referencia/python/config.yaml")).unwrap();
+        let mut secao = String::new();
+        let mut m = BTreeMap::new();
+        for linha in texto.lines() {
+            let sem_comentario = linha.split('#').next().unwrap_or("");
+            if sem_comentario.trim().is_empty() {
+                continue;
+            }
+            let recuada = sem_comentario.starts_with(' ');
+            let (k, v) = sem_comentario.trim().split_once(':').unwrap();
+            let (k, v) = (k.trim(), v.trim());
+            if v.is_empty() {
+                secao = k.to_owned();
+                continue;
+            }
+            let chave = if recuada {
+                format!("{secao}.{k}")
+            } else {
+                k.to_owned()
+            };
+            m.insert(chave, v.to_owned());
+        }
+        m
+    }
+
+    #[test]
+    fn defaults_iguais_ao_config_yaml_da_referencia() {
+        let y = escalares_yaml();
+        let c = Config::default();
+        let dec = |k: &str, v: Decimal| assert_eq!(d(&y[k]), v, "{k}");
+        let txt = |k: &str, v: String| assert_eq!(y[k], v, "{k}");
+        txt("mercado", c.mercado.to_string());
+        txt("pares", "auto".into());
+        assert_eq!(c.pares, Pares::Auto);
+        txt("auto_top_n", c.auto_top_n.to_string());
+        txt("moeda_cotacao", c.moeda_cotacao.clone());
+        txt("timeframe", c.timeframe.to_string());
+        txt("estrategia.ema_rapida", c.estrategia.ema_rapida.to_string());
+        txt("estrategia.ema_lenta", c.estrategia.ema_lenta.to_string());
+        txt(
+            "estrategia.filtro_tendencia",
+            c.estrategia.filtro_tendencia.to_string(),
+        );
+        txt(
+            "estrategia.ema_tendencia",
+            c.estrategia.ema_tendencia.to_string(),
+        );
+        dec(
+            "risco.risco_por_operacao_pct",
+            c.risco.risco_por_operacao_pct,
+        );
+        dec("risco.stop_loss_pct", c.risco.stop_loss_pct);
+        txt("risco.take_profit_pct", "null".into());
+        assert_eq!(c.risco.take_profit_pct, None);
+        dec(
+            "risco.max_alocacao_por_posicao_pct",
+            c.risco.max_alocacao_por_posicao_pct,
+        );
+        txt(
+            "risco.max_posicoes_abertas",
+            c.risco.max_posicoes_abertas.to_string(),
+        );
+        dec("risco.perda_diaria_max_pct", c.risco.perda_diaria_max_pct);
+        txt("futuros.alavancagem", c.futuros.alavancagem.to_string());
+        txt("futuros.modo_margem", "isolated".into());
+        assert_eq!(c.futuros.modo_margem, ModoMargem::Isolated);
+        txt(
+            "futuros.stop_na_corretora",
+            c.futuros.stop_na_corretora.to_string(),
+        );
+        dec("custos.taxa_spot_pct", c.custos.taxa_spot_pct);
+        dec("custos.taxa_futuros_pct", c.custos.taxa_futuros_pct);
+        dec("custos.slippage_pct", c.custos.slippage_pct);
+        dec("backtest.capital_inicial", c.backtest.capital_inicial);
+        txt("backtest.dias", c.backtest.dias.to_string());
+        dec("paper.capital_inicial", c.paper.capital_inicial);
+        txt(
+            "paper.intervalo_segundos",
+            c.paper.intervalo_segundos.to_string(),
+        );
+        txt("testnet", c.testnet.to_string());
+        assert_eq!(
+            y.len(),
+            26,
+            "campo novo no config.yaml sem correspondente aqui"
+        );
+    }
+
+    // ---- espelho das validações de robo/config.py ----
+
+    #[test]
+    fn mercado_invalido() {
+        assert!(com("mercado = \"margem\"").is_err());
+        assert_eq!(
+            com("mercado = \"futuros\"").unwrap().mercado,
+            Mercado::Futuros
+        );
+    }
+
+    #[test]
+    fn ema_rapida_deve_ser_menor_que_lenta() {
+        let e = com("[estrategia]\nema_rapida = 21\nema_lenta = 21").unwrap_err();
+        assert_eq!(
+            e,
+            ErroDominio::ConfigInvalida("ema_rapida deve ser menor que ema_lenta".into())
+        );
+        assert!(com("[estrategia]\nema_rapida = 30\nema_lenta = 21").is_err());
+        assert!(com("[estrategia]\nema_rapida = 20\nema_lenta = 21").is_ok());
+    }
+
+    #[test]
+    fn stop_deve_ser_positivo() {
+        let e = com("[risco]\nstop_loss_pct = 0").unwrap_err();
+        assert_eq!(
+            e,
+            ErroDominio::ConfigInvalida("stop_loss_pct deve ser maior que zero".into())
+        );
+        assert!(com("[risco]\nstop_loss_pct = -1.5").is_err());
+        assert!(com("[risco]\nstop_loss_pct = 0.5").is_ok());
+    }
+
+    #[test]
+    fn alavancagem_entre_1_e_125() {
+        for v in ["0", "126"] {
+            let t = format!("mercado = \"futuros\"\n[futuros]\nalavancagem = {v}");
+            assert_eq!(
+                com(&t).unwrap_err(),
+                ErroDominio::ConfigInvalida("alavancagem inválida (1 a 125)".into())
+            );
+        }
+        for v in ["1", "125"] {
+            assert!(
+                com(&format!(
+                    "mercado = \"futuros\"\n[futuros]\nalavancagem = {v}"
+                ))
+                .is_ok()
+            );
+        }
+        assert!(
+            com("[futuros]\nalavancagem = -2").is_err(),
+            "negativo não cabe em u32"
+        );
+    }
+
+    // ---- validações a mais ----
+
+    #[test]
+    fn validacoes_extras() {
+        let ruins = [
+            "[estrategia]\nema_rapida = 0",
+            "[estrategia]\nema_tendencia = 0",
+            "[risco]\nrisco_por_operacao_pct = 0",
+            "[risco]\nrisco_por_operacao_pct = 101",
+            "[risco]\ntake_profit_pct = 0",
+            "[risco]\nmax_alocacao_por_posicao_pct = 0",
+            "[risco]\nmax_posicoes_abertas = 0",
+            "[risco]\nperda_diaria_max_pct = 0",
+            "[custos]\nslippage_pct = -0.01",
+            "[backtest]\ncapital_inicial = 0",
+            "[paper]\nintervalo_segundos = 0",
+            "auto_top_n = 0",
+            "pares = []",
+            "pares = \"todos\"",
+            "pares = [\"BTC/BRL\"]",
+            "pares = [\"btc/usdt\"]",
+            "timeframe = \"1M\"",
+            "timeframe = \"7m\"",
+            "moeda_cotacao = \"usdt\"",
+        ];
+        for t in ruins {
+            assert!(com(t).is_err(), "deveria rejeitar: {t}");
+        }
+    }
+
+    #[test]
+    fn valores_validos_lidos_como_decimal_exato() {
+        let c = com(
+            "pares = [\"BTC/USDT\", \"ETH/USDT\"]\ntimeframe = \"15m\"\n\
+             [risco]\ntake_profit_pct = 6.0\n[custos]\ntaxa_spot_pct = 0.1\nslippage_pct = \"0.05\"\n\
+             [backtest]\ncapital_inicial = 1000",
+        )
+        .unwrap();
+        assert_eq!(
+            c.pares,
+            Pares::Lista(vec![
+                "BTC/USDT".parse().unwrap(),
+                "ETH/USDT".parse().unwrap()
+            ])
+        );
+        assert_eq!(c.timeframe.segundos(), 900);
+        assert_eq!(c.risco.take_profit_pct, Some(d("6")));
+        assert_eq!(
+            c.custos.taxa_spot_pct.to_string(),
+            "0.1",
+            "0.1 do TOML vira exatamente 0.1"
+        );
+        assert_eq!(c.custos.slippage_pct, d("0.05"));
+        assert_eq!(c.backtest.capital_inicial, d("1000"));
+        assert_eq!(c.taxa(), d("0.001"));
+        assert_eq!(c.alavancagem(), Decimal::ONE);
+        let f = com("mercado = \"futuros\"").unwrap();
+        assert_eq!(f.taxa(), d("0.0005"));
+        assert_eq!(f.alavancagem(), d("2"));
+    }
+
+    #[test]
+    fn chave_no_toml_e_rejeitada_sem_vazar_o_valor() {
+        let segredo = "AbCdEf0123456789SEGREDO";
+        for t in [
+            format!("api_key = \"{segredo}\""),
+            format!("[binance]\napi_secret = \"{segredo}\""),
+            format!("testnet = true\nBINANCE_API_SECRET = \"{segredo}\""),
+        ] {
+            let e = com(&t).unwrap_err().to_string();
+            assert!(
+                !e.contains(segredo),
+                "a mensagem de erro vazou o segredo: {e}"
+            );
+            assert!(e.contains("linha"), "{e}");
+        }
+    }
+
+    #[test]
+    fn campo_desconhecido_em_secao_e_rejeitado() {
+        assert!(com("[risco]\nstop = 3").is_err());
+    }
+}
