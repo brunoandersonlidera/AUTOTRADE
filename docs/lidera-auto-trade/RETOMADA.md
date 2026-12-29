@@ -2,6 +2,33 @@
 
 Registro para a próxima sessão. Confira o diff real antes de confiar nestas notas.
 
+## 29/12/2026 — dev: R0 completa (EM REVISÃO)
+
+**Commits**: `4473231` linha de base · `f965b4d` plano Rust (revisor) + entregas F0 ·
+`e276149` R0.D1 · `ccde2fa` R0.D2 · `423e4f7` R0.D3 (+ commits de entrega).
+Correção da nota abaixo: o hash da linha de base é `4473231`, e o `.gitattributes` só foi
+criado na R0.D3 (`testdata/** -text`); na F0 ficou `core.autocrlf=false` no repositório.
+
+**Ambiente local (Windows 11)**: `.venv` com Python 3.12.10 (ccxt 4.6.0, pandas 3.1.2,
+pytest 9.2.0); Visual Studio Build Tools 2026 (carga C++) e rustup com
+`stable-x86_64-pc-windows-msvc` = rustc 1.101.0. O cargo fica em `%USERPROFILE%\.cargo\bin`.
+
+**Módulos**: Python movido para `referencia/python/` (sem mudar código) e
+`referencia/python/gerar_paridade.py` novo; workspace Cargo com 10 crates vazios
+(`crates/*`), lints `unsafe_code=forbid` e `unwrap/expect` proibidos fora de testes;
+`testdata/paridade/` com 1200 candles (alta, baixa, lateral, volátil com gaps), sinais 9/21
+com e sem filtro 200 e backtest spot/futuros.
+
+**Comandos e resultados**: pytest da referência 10 passed; cenários 6 OK; `cargo fmt --check`,
+`clippy -D warnings`, `cargo test --workspace` verdes; gerador reproduzível (3 execuções com
+SHA-256 iguais, hashes em `docs/frentes/entregas/R0.D3.md`).
+
+**Perguntas abertas ao revisor**: R0.D3 (arquivo de backtest com take profit para cobrir
+`alvo`; colunas extras `ema_tendencia` e `metricas_brutas`).
+
+**Próxima ação**: aguardar `docs/frentes/revisoes/R0.D2.md` e `R0.D3.md`; tratar AJUSTAR; com a
+R0 APROVADA, começar a R1.D1 (crate `autotrade-dominio`).
+
 ## 29/12/2026 — decisão: reescrever em Rust
 
 - O dono escolheu reescrever tudo em Rust. Python congelado como referência (`referencia/python/`
