@@ -8,7 +8,7 @@ nasce em Rust. Arquitetura: [SPEC-005](../../specs/SPEC-005-arquitetura-rust.md)
 | Frente | Título | Marco | Estado | Revisão |
 |---|---|---|---|---|
 | F0 | Git e linha de base (Python) | — | **CONCLUÍDA PARCIAL** (git + commit + .venv feitos; resto absorvido pela R0) | — |
-| R0 | Reorganizar: Python vira referência, workspace Cargo, arquivos de paridade | base | **A FAZER** | — |
+| R0 | Reorganizar: Python vira referência, workspace Cargo, arquivos de paridade | base | **EM ANDAMENTO** (R0.D1 entregue) | — |
 | R1 | Domínio e configuração | base | aguardando R0 | — |
 | R2 | Indicadores e EMA Cross com paridade | base | aguardando R1 | — |
 | R3 | Backtest e CLI `backtest` com paridade | base / C | aguardando R2 | — |
