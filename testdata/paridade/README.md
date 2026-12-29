@@ -35,11 +35,16 @@ Saída de `calcular_sinais` com EMA 9/21, sem filtro e com filtro de tendência 
 - Sem filtro, `permite_long` e `permite_short` são sempre `true`. Com filtro, enquanto a EMA 200
   não existe, as duas são `false` (comparação com NaN, como no pandas).
 
-## `backtest_spot.json` e `backtest_futuros.json`
+## `backtest_*.json`
 
 `rodar_backtest` sobre `candles.csv` com o `config.yaml` da referência (EMA 9/21 sem filtro,
 risco 1 %, stop 3 %, sem take profit, alocação máx. 25 %, alavancagem 2 nos futuros, taxas
 0,10 %/0,05 %, slippage 0,05 %, capital 1000).
+
+`backtest_spot_alvo6.json` e `backtest_futuros_alvo6.json`: mesmos candles e parâmetros, mas com
+`take_profit_pct: 6`, para cobrir a saída por `alvo` (spot: 2 alvos; futuros: 6). Nenhum candle
+desses dados toca stop e alvo juntos, e nenhum alvo é executado no gap de abertura. Essas duas
+regras ficam para testes unitários na R3.
 
 - `parametros`: os valores usados.
 - `resumo`: exatamente o que `Resultado.resumo()` devolve (já arredondado).

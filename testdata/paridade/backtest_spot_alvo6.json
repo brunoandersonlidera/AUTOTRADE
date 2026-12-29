@@ -1,0 +1,232 @@
+{
+  "gerado_por": "referencia/python/gerar_paridade.py",
+  "candles": "candles.csv",
+  "parametros": {
+    "mercado": "spot",
+    "estrategia": {
+      "ema_rapida": 9,
+      "ema_lenta": 21,
+      "filtro_tendencia": false,
+      "ema_tendencia": 200
+    },
+    "risco": {
+      "risco_por_operacao_pct": 1.0,
+      "stop_loss_pct": 3.0,
+      "take_profit_pct": 6.0,
+      "max_alocacao_por_posicao_pct": 25,
+      "max_posicoes_abertas": 5,
+      "perda_diaria_max_pct": 5.0
+    },
+    "futuros": {
+      "alavancagem": 2
+    },
+    "custos": {
+      "taxa_spot_pct": 0.1,
+      "taxa_futuros_pct": 0.05,
+      "slippage_pct": 0.05
+    },
+    "capital_inicial": 1000
+  },
+  "resumo": {
+    "par": "SINTETICO/USDT",
+    "retorno_%": -3.18,
+    "buy&hold_%": 10.84,
+    "operacoes": 18,
+    "acerto_%": 33.3,
+    "fator_lucro": 0.6,
+    "drawdown_max_%": -5.39,
+    "taxas": 8.99
+  },
+  "metricas_brutas": {
+    "capital_final": 968.1812100782911,
+    "retorno_pct": -3.1818789921708945,
+    "buy_hold_pct": 10.839542970690497,
+    "operacoes": 18,
+    "acerto_pct": 33.33333333333333,
+    "fator_lucro": 0.5989053608622167,
+    "drawdown_max_pct": -5.393796622045366,
+    "taxas": 8.99362896032193
+  },
+  "operacoes": [
+    {
+      "lado": 1,
+      "entrada_ts": "2026-01-12T15:00:00Z",
+      "entrada": 154.09701,
+      "qtd": 1.62235464529779,
+      "saida_ts": "2026-01-14T04:00:00Z",
+      "saida": 157.84104,
+      "motivo": "cruzamento",
+      "resultado": 5.5680703181716185
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-01-20T16:00:00Z",
+      "entrada": 126.55324499999999,
+      "qtd": 1.9864525605767196,
+      "saida_ts": "2026-01-20T19:00:00Z",
+      "saida": 124.627655,
+      "motivo": "cruzamento",
+      "resultado": -4.324052128093862
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-01-27T13:00:00Z",
+      "entrada": 105.10252499999999,
+      "qtd": 2.3815888775985115,
+      "saida_ts": "2026-01-29T02:00:00Z",
+      "saida": 106.64665000000001,
+      "motivo": "cruzamento",
+      "resultado": 3.1731714456011937
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-01-30T20:00:00Z",
+      "entrada": 105.87290999999999,
+      "qtd": 2.371752107398576,
+      "saida_ts": "2026-02-03T21:00:00Z",
+      "saida": 108.82556,
+      "motivo": "cruzamento",
+      "resultado": 6.493742311232669
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-05T12:00:00Z",
+      "entrada": 107.863905,
+      "qtd": 2.34302413756231,
+      "saida_ts": "2026-02-07T08:00:00Z",
+      "saida": 109.58518000000001,
+      "motivo": "cruzamento",
+      "resultado": 3.5235004175367406
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-07T11:00:00Z",
+      "entrada": 110.60527499999999,
+      "qtd": 2.2929160303711753,
+      "saida_ts": "2026-02-07T13:00:00Z",
+      "saida": 109.04545,
+      "motivo": "cruzamento",
+      "resultado": -4.080188415508845
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-08T13:00:00Z",
+      "entrada": 106.11303,
+      "qtd": 2.380372711883121,
+      "saida_ts": "2026-02-08T15:00:00Z",
+      "saida": 101.37928500000001,
+      "motivo": "stop",
+      "resultado": -11.761986467564585
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-08T22:00:00Z",
+      "entrada": 104.79236999999999,
+      "qtd": 2.3823114638054648,
+      "saida_ts": "2026-02-09T12:00:00Z",
+      "saida": 111.0243722439,
+      "motivo": "alvo",
+      "resultado": 14.332427688975589
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-11T15:00:00Z",
+      "entrada": 106.74334499999999,
+      "qtd": 2.372336854279653,
+      "saida_ts": "2026-02-11T22:00:00Z",
+      "saida": 103.48927412767499,
+      "motivo": "stop",
+      "resultado": -8.218494847182862
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-12T12:00:00Z",
+      "entrada": 105.91292999999999,
+      "qtd": 2.3715380886997655,
+      "saida_ts": "2026-02-12T16:00:00Z",
+      "saida": 112.2115719471,
+      "motivo": "alvo",
+      "resultado": 14.420178720183511
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-13T21:00:00Z",
+      "entrada": 116.068005,
+      "qtd": 2.195106155747554,
+      "saida_ts": "2026-02-13T22:00:00Z",
+      "saida": 114.512715,
+      "motivo": "cruzamento",
+      "resultado": -3.9201758108413145
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-13T23:00:00Z",
+      "entrada": 116.94844499999999,
+      "qtd": 2.1702002819116366,
+      "saida_ts": "2026-02-14T01:00:00Z",
+      "saida": 113.383271654175,
+      "motivo": "stop",
+      "resultado": -8.237006156589324
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-14T16:00:00Z",
+      "entrada": 116.548245,
+      "qtd": 2.1599835910783574,
+      "saida_ts": "2026-02-15T22:00:00Z",
+      "saida": 113.89302500000001,
+      "motivo": "cruzamento",
+      "resultado": -6.232980992610303
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-16T11:00:00Z",
+      "entrada": 119.289615,
+      "qtd": 2.0972827477130145,
+      "saida_ts": "2026-02-16T12:00:00Z",
+      "saida": 115.653071086725,
+      "motivo": "stop",
+      "resultado": -8.119602052843454
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-17T22:00:00Z",
+      "entrada": 115.13753999999999,
+      "qtd": 2.1552844624578293,
+      "saida_ts": "2026-02-18T01:00:00Z",
+      "saida": 111.62757209309999,
+      "motivo": "stop",
+      "resultado": -8.053722616188969
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-19T02:00:00Z",
+      "entrada": 110.47520999999999,
+      "qtd": 2.22801767340899,
+      "saida_ts": "2026-02-19T03:00:00Z",
+      "saida": 108.30582000000001,
+      "motivo": "cruzamento",
+      "resultado": -5.3208872619633025
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-19T12:00:00Z",
+      "entrada": 111.845895,
+      "qtd": 2.188819701769821,
+      "saida_ts": "2026-02-19T14:00:00Z",
+      "saida": 108.43627289092501,
+      "motivo": "stop",
+      "resultado": -7.945205996961527
+    },
+    {
+      "lado": 1,
+      "entrada_ts": "2026-02-19T21:00:00Z",
+      "entrada": 112.72633499999999,
+      "qtd": 2.1541035379074316,
+      "saida_ts": "2026-02-19T23:00:00Z",
+      "saida": 111.50422,
+      "motivo": "fim do teste",
+      "resultado": -3.115578077062162
+    }
+  ]
+}

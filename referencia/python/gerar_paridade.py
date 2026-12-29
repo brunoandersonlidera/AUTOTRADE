@@ -168,11 +168,16 @@ def main():
     gravar_sinais(df, est, a.saida / "sinais_ema_9_21.csv")
     gravar_sinais(df, {**est, "filtro_tendencia": True, "ema_tendencia": 200}, a.saida / "sinais_ema_9_21_filtro200.csv")
 
-    for mercado in ("spot", "futuros"):
-        cfg = copy.deepcopy(base)
-        cfg["mercado"] = mercado
-        cfg["estrategia"] = copy.deepcopy(est)
-        gravar_backtest(df, cfg, a.saida / f"backtest_{mercado}.json")
+    # sufixo do arquivo -> take_profit_pct (None = default do config.yaml, sai só no cruzamento)
+    variantes = {"": None, "_alvo6": 6.0}
+    for sufixo, take_profit in variantes.items():
+        for mercado in ("spot", "futuros"):
+            cfg = copy.deepcopy(base)
+            cfg["mercado"] = mercado
+            cfg["estrategia"] = copy.deepcopy(est)
+            if take_profit is not None:
+                cfg["risco"]["take_profit_pct"] = take_profit
+            gravar_backtest(df, cfg, a.saida / f"backtest_{mercado}{sufixo}.json")
 
     for f in sorted(a.saida.iterdir()):
         print(f"{f.name}: {f.stat().st_size} bytes")
