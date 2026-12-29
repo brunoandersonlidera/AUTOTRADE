@@ -2,6 +2,23 @@
 
 Registro para a próxima sessão. Confira o diff real antes de confiar nestas notas.
 
+## 29/12/2026 — dev: R0.D4 e R1 (EM REVISÃO)
+
+**Commits**: `eea4d82` R0.D4 (backtest com alvo 6 %: 2 alvos no spot, 6 nos futuros; nenhum
+candle com stop e alvo juntos, lacuna para teste unitário na R3) · `0d1b11e` R1.D1 (crate
+`autotrade-dominio`: tipos, `EstadoOrdem` com tabela da SPEC-003, `Intencao`) · `5f29162` R1.D2
+(`config/autotrade.toml`, `dominio::config`, `Credenciais`/`Segredo`).
+
+**Resultados**: fmt/clippy verdes; `cargo test --workspace` com 36 testes no domínio; pytest da
+referência 10 passed. O domínio depende só de chrono, rust_decimal, serde, thiserror e toml.
+
+**Perguntas abertas ao revisor**: saídas de `EM_CONCILIACAO` (R1.D1); config dentro do
+`autotrade-dominio` em vez de crate próprio; validações a mais na config (lista na R1.D2);
+`zeroize` para `Segredo`.
+
+**Próxima ação**: aguardar as revisões R0.D4, R1.D1 e R1.D2; tratar AJUSTAR; com a R1 APROVADA,
+começar a R2.D1 (crate `autotrade-indicadores`: EMA/SMA em lote e incremental).
+
 ## 29/12/2026 — dev: R0 completa (EM REVISÃO)
 
 **Commits**: `4473231` linha de base · `f965b4d` plano Rust (revisor) + entregas F0 ·
