@@ -1,0 +1,18 @@
+# segredos
+.env
+.env.*
+!.env.example
+# gerados pelo robô
+logs/
+estado/
+dados/
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+# claude code local
+.claude/settings.local.json
+
+# pacote de skills (binário)
+Lidera-Auto-Trade-Skills.zip

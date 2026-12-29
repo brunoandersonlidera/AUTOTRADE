@@ -1,0 +1,49 @@
+# ===== Configuração do robô EMA Cross =====
+
+# Mercado: "spot" (só compra/vende, sem short) ou "futuros" (USDⓈ-M, long e short)
+mercado: spot
+
+# Pares. Use uma lista (ex.: [BTC/USDT, ETH/USDT]) ou "auto" para escolher
+# automaticamente os N pares de maior volume na moeda de cotação.
+pares: auto
+auto_top_n: 15
+moeda_cotacao: USDT
+
+# Tempo gráfico dos candles: 1m, 5m, 15m, 1h, 4h, 1d ...
+timeframe: 1h
+
+estrategia:
+  ema_rapida: 9
+  ema_lenta: 21
+  # Filtro opcional: só compra acima (e só vende a descoberto abaixo) da EMA de tendência
+  filtro_tendencia: false
+  ema_tendencia: 200
+
+risco:
+  risco_por_operacao_pct: 1.0      # % do capital que se aceita perder se o stop for atingido
+  stop_loss_pct: 3.0               # stop em % do preço de entrada
+  take_profit_pct: null            # ex.: 6.0; null = sai só no cruzamento contrário
+  max_alocacao_por_posicao_pct: 25 # teto do valor da posição em % do capital (antes da alavancagem)
+  max_posicoes_abertas: 5
+  perda_diaria_max_pct: 5.0        # atingido isso, não abre novas posições no dia (UTC)
+
+futuros:
+  alavancagem: 2                   # baixa de propósito
+  modo_margem: isolated            # isolated ou cross
+  stop_na_corretora: true          # envia ordem STOP_MARKET reduce-only (só modo real)
+
+custos:
+  taxa_spot_pct: 0.10
+  taxa_futuros_pct: 0.05
+  slippage_pct: 0.05
+
+backtest:
+  capital_inicial: 1000
+  dias: 180
+
+paper:
+  capital_inicial: 1000
+  intervalo_segundos: 60
+
+# Usa a testnet/demo da Binance no modo real (recomendado para o primeiro teste)
+testnet: true
