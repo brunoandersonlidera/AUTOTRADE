@@ -1,4 +1,4 @@
-# Frentes de trabalho — Marco A (recuperação de ordens)
+# Frentes de trabalho — reescrita em Rust e Marco A
 
 ## Papéis
 
@@ -13,8 +13,9 @@
 - **Frente (Fn)**: um bloco de trabalho com objetivo e critério de aceite próprios. Só começa
   depois que a anterior foi aprovada.
 - **Delta (Fn.Dm)**: uma mudança pequena e revisável dentro da frente (um commit). Cada delta
-  deixa `python -m pytest` verde, exceto o delta que introduz o teste que reproduz a falha,
-  que deve falhar de propósito e dizer isso.
+  deixa `cargo fmt --check`, `cargo clippy -- -D warnings` e `cargo test` verdes (e o pytest
+  da referência em `referencia/python/`). Um teste que reproduz falha ainda não corrigida entra
+  com `#[ignore = "motivo"]` e é citado na entrega.
 
 ## Ciclo de cada delta
 
@@ -46,7 +47,7 @@ Status de todas as frentes: [STATUS.md](STATUS.md).
 - Arquivos alterados: ...
 - O que mudou: ...
 - Testes novos: nome_do_teste — o que prova
-- Saída do pytest: (colar o resumo, ex.: "14 passed")
+- Saída de fmt, clippy e cargo test: (colar o resumo)
 - Riscos e pendências: ...
 - Como desfazer: git revert <hash>
 ```
@@ -54,9 +55,9 @@ Status de todas as frentes: [STATUS.md](STATUS.md).
 ## Regras para o dev (além do CLAUDE.md)
 
 1. Uma frente por vez, na ordem de [STATUS.md](STATUS.md). Não pule nem junte frentes.
-2. Nada de rede: exchange falsa em todos os testes. Não leia `.env`, não rode `main.py real`.
+2. Nada de rede: exchange falsa ou wiremock em todos os testes. Não leia `.env`, não rode o modo real.
 3. Não mude defaults de risco, `testnet`, nem as travas do modo real.
 4. Nenhuma retentativa automática de criação de ordem, em nenhuma camada.
-5. Não apague o comportamento atual do paper: os 10 testes originais continuam passando.
+5. O Python em `referencia/python/` não é evoluído; só recebe o gerador de paridade. Seus testes continuam passando.
 6. Cada comportamento novo tem teste que falharia sem ele.
 7. Dúvida de escopo: escreva a pergunta na entrega e pare; o revisor responde na revisão.

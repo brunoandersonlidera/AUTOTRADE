@@ -1,7 +1,7 @@
 # SPEC-003 — Ciclo de ordens e recuperação de estado incerto
 
 - Estado: **proposta — Marco A** · Skills: `/lidera-trade-ordens`, `/lidera-trade-binance`, `/lidera-trade-conciliacao`
-- Código afetado: `robo/corretoras.py` (`CorretoraReal`), `robo/robo.py`, novo `robo/ordens/`
+- Implementação: **em Rust** (crates `exchange`, `armazenamento`, `motor`, `binance`; frentes R4–R7). O comportamento atual descrito abaixo é o da referência Python.
 
 ## Problema (comportamento atual)
 `CorretoraReal.abrir` chama `create_order` a mercado e só grava a posição se receber resposta.

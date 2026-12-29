@@ -1,5 +1,9 @@
 # Arquitetura
 
+> As seções 1 a 3 descrevem a **referência Python** (`referencia/python/` após a R0). A
+> implementação nova em Rust está na [SPEC-005](../specs/SPEC-005-arquitetura-rust.md); a seção 4
+> (arquitetura-alvo) vale para ela.
+
 ## 1. Visão de componentes (como está hoje)
 
 ```mermaid

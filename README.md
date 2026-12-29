@@ -1,92 +1,80 @@
 # Lidera Auto Trade
 
-Robô que opera automaticamente na **Binance** guiado por indicadores técnicos. Hoje roda a
-estratégia **EMA Cross** no **spot** e em **futuros USDⓈ-M**, com três modos: **backtest**,
-**paper** (simulação ao vivo) e **real** (conta demo por padrão).
+Robô que opera automaticamente na **Binance** guiado por indicadores técnicos, começando pela
+estratégia **EMA Cross** no **spot** e em **futuros USDⓈ-M**, com modos **backtest**, **paper** e
+**real** (conta demo por padrão).
 
 > ⚠️ Trading envolve risco de perda total. Resultados passados não garantem resultados futuros.
-> O projeto está em **desenvolvimento e homologação**: não há aptidão declarada para dinheiro real.
-> Antes de qualquer uso real, conclua o **Marco A** do roteiro (recuperação de ordens).
+> O projeto está em **desenvolvimento**: não há aptidão declarada para dinheiro real.
 
-## Situação atual (29/12/2026)
+## Situação (29/12/2026)
 
-| Área | Estado |
+O dono decidiu **reescrever o robô em Rust** ([ADR 0003](docs/adr/0003-reescrita-em-rust.md)).
+O robô Python que já funciona vira **referência** em `referencia/python/` e gera os arquivos de
+paridade que o Rust precisa reproduzir.
+
+| Etapa | Estado |
 |---|---|
-| Estratégia EMA Cross (9/21, filtro EMA 200 opcional) | ✅ implementada e testada |
-| Backtest candle a candle com taxas e slippage | ✅ |
-| Paper trading com preços reais | ✅ |
-| Modo real (demo/testnet e dinheiro real com dupla confirmação) | ⚠️ funciona, mas sem recuperação de ordem incerta |
-| Recuperação de ordens, reserva e conciliação (Marco A) | ⏳ pendente — ver [SPEC-003](specs/SPEC-003-ciclo-de-ordens.md) |
-| Dados normalizados e replay (Marco B) | ⏳ |
-| Comparação baseline × indicadores × IA (Marco C) | ⏳ |
-| Homologação: testnet, modo sombra (Marco D) | ⏳ |
+| Robô Python (EMA Cross, backtest, paper, real com travas) | ✅ referência, congelado |
+| R0–R3: workspace Rust, domínio, EMA Cross e backtest com paridade | ⏳ em andamento |
+| R4–R7: ordens com recuperação, reserva, Binance Spot, motor ao vivo (Marco A) | ⏳ |
+| R8: futuros USDⓈ-M | ⏳ |
 
-Detalhes e pendências em [docs/lidera-auto-trade/RETOMADA.md](docs/lidera-auto-trade/RETOMADA.md).
+Status ao vivo: [docs/frentes/STATUS.md](docs/frentes/STATUS.md).
 
-## Início rápido (Windows / PowerShell)
+## Uso
+
+### Rust (à medida que as frentes forem entregues)
 
 ```powershell
 cd D:\Sites\AUTOTRADE
-py -3 -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-python -m pytest                       # 10 testes, sem rede
-python main.py backtest                # top 15 pares por volume, 180 dias, 1h
-python main.py paper                   # simula ao vivo, não envia ordens
+cargo test --workspace
+cargo run -p autotrade -- backtest --csv testdata/paridade/candles.csv      # a partir da R3
+cargo run -p autotrade -- paper                                             # a partir da R7
 ```
 
-Modo real (conta demo da Binance, dinheiro fictício):
+### Referência Python (funciona hoje)
 
 ```powershell
-copy .env.example .env                 # preencha as chaves da demo.binance.com
-python main.py real
+cd D:\Sites\AUTOTRADE\referencia\python      # antes da R0: na raiz do projeto
+..\..\.venv\Scripts\activate
+python -m pytest
+python main.py backtest
+python main.py paper
 ```
 
-Dinheiro real exige `testnet: false` no `config.yaml`, a flag `--confirmo-dinheiro-real` e digitar
-`OPERAR`. Crie a chave **sem permissão de saque** e restrita ao seu IP. Nunca cole chaves em chats.
+Não use o modo real do Python: ele tem a lacuna descrita na
+[SPEC-003](specs/SPEC-003-ciclo-de-ordens.md) (ordem aceita pela Binance pode ficar sem registro).
 
-Mais exemplos de linha de comando em [docs/operacao.md](docs/operacao.md).
-
-## Como funciona, em uma figura
+## Como funciona
 
 ```mermaid
 flowchart LR
-    B[(Binance<br/>ccxt)] -->|candles e preços| D[dados.py]
-    D -->|só candles fechados| E[estrategia.py<br/>EMA Cross]
-    E -->|sinal +1 / -1| R[robo.py<br/>laço]
-    R -->|tamanho, stop, alvo| K[risco.py]
-    R -->|abrir / fechar| C{corretoras.py}
-    C -->|paper| P[CorretoraPaper<br/>simulada]
-    C -->|real/demo| X[CorretoraReal] -->|ordens| B
-    P & X --> S[(estado/*.json)]
-    P & X --> L[(logs/operacoes_*.csv)]
+    B[(Binance)] -->|candles fechados| E[estrategia<br/>EMA Cross]
+    E -->|sinal| M[motor]
+    M --> R[risco<br/>tamanho, stop, reserva]
+    R --> EM[emissor<br/>intenção durável]
+    EM -->|ordem com clientOrderId| B
+    B -->|ordens, negócios| RC[reconciliador]
+    RC --> DB[(SQLite<br/>intenções, fills, ledger)]
+    EM --> DB
 ```
 
-Arquitetura completa em [docs/arquitetura.md](docs/arquitetura.md) e fluxogramas em
-[docs/fluxogramas.md](docs/fluxogramas.md).
+Arquitetura Rust: [SPEC-005](specs/SPEC-005-arquitetura-rust.md). Comportamento: SPEC-001 a 004.
+Fluxogramas: [docs/fluxogramas.md](docs/fluxogramas.md).
 
-## Estrutura do repositório
+## Estrutura
 
 ```
-main.py                 linha de comando: backtest | paper | real
-config.yaml             parâmetros (mercado, pares, timeframe, estratégia, risco, custos)
-.env.example            modelo das chaves (o .env real nunca vai para o Git)
-robo/
-  config.py             leitura e validação do config, credenciais, taxa e alavancagem
-  dados.py              conexão ccxt, seleção de pares, candles, cache, CSV
-  indicadores.py        EMA
-  estrategia.py         sinais EMA Cross (interface calcular_sinais)
-  risco.py              tamanho da posição, stop e alvo
-  backtest.py           simulador histórico e métricas
-  corretoras.py         CorretoraPaper e CorretoraReal, estado persistido
-  robo.py               laço ao vivo (paper/real)
-tests/                  testes automáticos (pytest, sem rede)
-docs/                   documentação, diagramas, ADRs e roteiro
-specs/                  especificações funcionais (como está e o que vem)
-ferramentas/            instalador dos agentes, skills e settings do Claude Code
-.claude/agents/         agentes do Claude Code para este projeto
-.claude/skills/         skills do Claude Code (pacote lidera-trade-* + skills do robô)
-CLAUDE.md               regras para o Claude Code trabalhar neste repositório
+Cargo.toml, crates/       implementação Rust (criada na R0)
+config/autotrade.toml     configuração (R1)
+testdata/paridade/        saídas da referência Python que o Rust reproduz
+referencia/python/        robô Python original (movido na R0)
+docs/                     documentação, diagramas, ADRs, roteiro e frentes de trabalho
+specs/                    especificações SPEC-001 a SPEC-005
+ferramentas/              instalador de agents, skills e settings do Claude Code
+.claude/                  skills lidera-trade-* e (após instalar) agents do projeto
+CLAUDE.md                 regras para o Claude Code
 ```
 
 ## Documentação
@@ -94,32 +82,25 @@ CLAUDE.md               regras para o Claude Code trabalhar neste repositório
 | Documento | Conteúdo |
 |---|---|
 | [docs/README.md](docs/README.md) | Índice geral |
-| [docs/arquitetura.md](docs/arquitetura.md) | Componentes, sequência de um ciclo, estados, arquitetura-alvo |
-| [docs/fluxogramas.md](docs/fluxogramas.md) | Ciclo ao vivo, decisão de entrada, backtest, travas do modo real |
-| [docs/estrategia-ema-cross.md](docs/estrategia-ema-cross.md) | Regras da estratégia e parâmetros |
-| [docs/risco.md](docs/risco.md) | Regras de risco e exemplo numérico |
-| [docs/operacao.md](docs/operacao.md) | Como rodar, arquivos gerados, segurança das chaves, incidentes |
+| [docs/frentes/](docs/frentes/) | Plano em frentes e deltas, entregas e revisões |
+| [docs/arquitetura.md](docs/arquitetura.md) | Arquitetura atual (Python) e alvo |
+| [docs/fluxogramas.md](docs/fluxogramas.md) | Ciclo ao vivo, entrada, backtest, recuperação de ordem |
+| [docs/estrategia-ema-cross.md](docs/estrategia-ema-cross.md) · [docs/risco.md](docs/risco.md) | Regras de estratégia e risco |
+| [docs/operacao.md](docs/operacao.md) | Como rodar, chaves, incidentes |
 | [docs/roadmap.md](docs/roadmap.md) | Marcos A–D |
 | [docs/adr/](docs/adr/) | Decisões de arquitetura |
-| [specs/](specs/) | SPEC-001 a SPEC-004 |
-| [docs/lidera-auto-trade/GUIA-LIDERA-AUTO-TRADE.md](docs/lidera-auto-trade/GUIA-LIDERA-AUTO-TRADE.md) | Guia de engenharia (pacote Lidera) |
+| [docs/lidera-auto-trade/GUIA-LIDERA-AUTO-TRADE.md](docs/lidera-auto-trade/GUIA-LIDERA-AUTO-TRADE.md) | Guia de engenharia |
 
 ## Claude Code
 
-Os agentes e as duas skills do robô ficam em `ferramentas/claude/`. Instale uma vez em `.claude/`
-(não sobrescreve nada que já exista):
+Papéis: o Claude no VS Code é o **dev**; o Claude do projeto é **revisor e tester**. Eles se
+coordenam pelos arquivos em `docs/frentes/`.
+
+Instalar ou atualizar os agents e skills do projeto em `.claude/`:
 
 ```powershell
-py -3 ferramentas\instalar_claude.py            # simula
-py -3 ferramentas\instalar_claude.py --aplicar  # grava
+py -3 ferramentas\instalar_claude.py --aplicar --atualizar
 ```
 
-Depois abra o Claude Code nesta pasta. Ele lê o [CLAUDE.md](CLAUDE.md) e encontra:
-
-- **Skills** (`/nome`): `/lidera-trade-mapear`, `/lidera-trade-ordens`, `/lidera-trade-risco`,
-  `/lidera-trade-backtest`, `/lidera-trade-indicadores` e as demais do pacote, além de
-  `/robo-nova-estrategia` e `/robo-rodar-backtest`, próprias deste código.
-- **Agentes**: `revisor-risco`, `engenheiro-binance`, `analista-backtest`, `auditor-seguranca`.
-
-Primeira missão sugerida: `/lidera-trade-mapear` seguida de `/lidera-trade-ordens` para o Marco A
-(texto completo no guia, seção 1).
+Agents: `revisor-risco`, `engenheiro-binance`, `analista-backtest`, `auditor-seguranca`.
+Skills: `/robo-nova-estrategia`, `/robo-rodar-backtest` e o pacote `/lidera-trade-*`.

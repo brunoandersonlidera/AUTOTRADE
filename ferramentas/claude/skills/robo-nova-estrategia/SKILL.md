@@ -1,31 +1,30 @@
 ---
 name: robo-nova-estrategia
-description: Adicionar ou alterar uma estratégia ou indicador do robô EMA Cross mantendo a interface calcular_sinais, sem olhar o futuro e com testes.
+description: Adicionar ou alterar uma estratégia ou indicador do robô em Rust, implementando o trait Estrategia, sem olhar o futuro e com testes e paridade quando houver referência.
 ---
-# Nova estratégia ou indicador no robô
+# Nova estratégia ou indicador (Rust)
 
 Pedido do usuário — $ARGUMENTS
 
-Leia `CLAUDE.md`, `docs/estrategia-ema-cross.md` e `specs/SPEC-001-estrategia-ema-cross.md`.
-Para indicadores com fórmula padronizada, siga também `/lidera-trade-indicadores`.
+Leia `CLAUDE.md`, `docs/estrategia-ema-cross.md`, `specs/SPEC-001-estrategia-ema-cross.md` e
+`specs/SPEC-005-arquitetura-rust.md`. Para indicadores padronizados siga também `/lidera-trade-indicadores`.
 
 ## Procedimento
-1. Escreva a regra em português simples (quando compra, quando vende, quais parâmetros) e
-   confirme com o usuário se houver ambiguidade.
-2. Indicador novo vai em `robo/indicadores.py` como função pura sobre `pd.Series`, ausente
-   durante o aquecimento. Crie teste com valores calculados à mão.
-3. A estratégia DEVE devolver o `df` com `sinal` (1, −1, 0), `permite_long` e `permite_short`.
-   Se for alternativa ao EMA Cross, adicione `estrategia.tipo` no `config.yaml` (padrão
-   `ema_cross`) e escolha a função em `calcular_sinais`, sem mudar o comportamento atual.
-4. Parâmetros novos entram no `config.yaml` com comentário e validação em `robo/config.py`.
-5. Ajuste `candles_minimos` se a estratégia precisar de mais histórico.
-6. Teste de não olhar o futuro: alterar o último candle não muda sinais anteriores.
-7. Rode `python -m pytest` e um backtest offline com CSV sintético.
-8. Atualize `docs/estrategia-ema-cross.md` (ou crie `docs/estrategia-<nome>.md`) e a spec.
+1. Escreva a regra em português simples (quando compra, quando vende, parâmetros) e confirme
+   com o usuário se houver ambiguidade.
+2. Indicador novo vai no crate `autotrade-indicadores`, em lote e incremental, ausente durante o
+   aquecimento. Teste com valores calculados à mão e teste lote == incremental (`proptest`).
+3. A estratégia implementa o trait `Estrategia` no crate `autotrade-estrategia` e devolve, por
+   candle fechado, `sinal` (+1, −1, 0), `permite_long` e `permite_short`.
+4. Parâmetros novos entram em `config/autotrade.toml` com comentário, default e validação.
+   Selecione a estratégia por `estrategia.tipo` (padrão `ema_cross`), sem mudar o comportamento atual.
+5. Teste de não olhar o futuro: alterar o último candle não muda sinais anteriores.
+6. Rode `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+   `cargo test --workspace` e um backtest offline.
+7. Atualize a documentação da estratégia e a spec.
 
 ## Aceitação
-Todos os testes passam, o EMA Cross padrão produz exatamente os mesmos sinais de antes, e a nova
-estratégia tem teste de valor e de não olhar o futuro.
+Paridade do EMA Cross inalterada; nova estratégia com teste de valor e de não olhar o futuro.
 
 ## Entrega
 Arquivos alterados, regra implementada, saída dos testes e ressalvas. Sem recomendação de operar

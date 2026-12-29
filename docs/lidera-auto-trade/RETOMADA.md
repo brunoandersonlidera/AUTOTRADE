@@ -2,6 +2,15 @@
 
 Registro para a próxima sessão. Confira o diff real antes de confiar nestas notas.
 
+## 29/12/2026 — decisão: reescrever em Rust
+
+- O dono escolheu reescrever tudo em Rust. Python congelado como referência (`referencia/python/`
+  a partir da R0). Plano: `docs/frentes/STATUS.md` e `frentes-rust.md`; arquitetura: SPEC-005;
+  decisão: ADR 0003.
+- Estado no momento da decisão: dev tinha feito `git init`, commit da linha de base
+  (`4472231`), `.gitattributes`, `.gitignore` com o zip, e criado o `.venv`.
+- F0–F5 (plano Python) substituídas por R0–R9.
+
 ## 29/12/2026 — estruturação do projeto
 
 **Feito**
