@@ -20,3 +20,8 @@ Lidera-Auto-Trade-Skills.zip
 target/
 # cópias de segurança do instalador do Claude Code
 .claude/**/*.bak
+# do modelo Rust do GitHub (repositório remoto)
+**/*.rs.bk
+*.pdb
+**/mutants.out*/
+rustc-ice-*.txt
