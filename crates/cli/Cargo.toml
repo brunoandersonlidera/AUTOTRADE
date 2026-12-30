@@ -11,3 +11,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
+autotrade-backtest.workspace = true
+autotrade-dominio.workspace = true
+autotrade-estrategia.workspace = true
+clap.workspace = true
+csv.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

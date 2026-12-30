@@ -1,8 +1,217 @@
-//! Binário `autotrade`. Os subcomandos `backtest`, `paper` e `real` chegam na R3 e na R7.
+//! Binário `autotrade`. Nesta versão só há `backtest` (offline, com CSV). `paper` e `real`
+//! chegam na R7, com as mesmas travas do Python.
+//!
+//! ```text
+//! autotrade backtest --csv testdata/paridade/candles.csv
+//! autotrade --mercado futuros --timeframe 1h backtest --csv meus_dados.csv
+//! ```
 
-fn main() {
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use autotrade_backtest::{Parametros, Resumo, carregar_csv, rodar};
+use autotrade_dominio::config::{Config, Timeframe};
+use autotrade_dominio::{Decimal, Mercado};
+use autotrade_estrategia::EmaCross;
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Parser)]
+#[command(
+    name = "autotrade",
+    version,
+    about = "Lidera Auto Trade: robô EMA Cross para a Binance"
+)]
+struct Cli {
+    /// Arquivo de configuração.
+    #[arg(long, global = true, default_value = "config/autotrade.toml")]
+    config: PathBuf,
+    /// Sobrescreve o `mercado` do arquivo de configuração.
+    #[arg(long, global = true, value_enum)]
+    mercado: Option<MercadoArg>,
+    /// Sobrescreve o `timeframe` do arquivo de configuração (1m, 5m, 15m, 1h, 4h, 1d...).
+    #[arg(long, global = true)]
+    timeframe: Option<String>,
+    #[command(subcommand)]
+    comando: Comando,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MercadoArg {
+    Spot,
+    Futuros,
+}
+
+#[derive(Subcommand)]
+enum Comando {
+    /// Testa a estratégia num histórico de candles (offline).
+    Backtest {
+        /// CSV com colunas ts, open, high, low, close, volume (ts = abertura do candle).
+        #[arg(long)]
+        csv: Option<PathBuf>,
+        /// Onde gravar o resumo.
+        #[arg(long, default_value = "logs/backtest_resultado.csv")]
+        saida: PathBuf,
+    },
+}
+
+fn carregar_config(cli: &Cli) -> Result<Config> {
+    let texto = fs::read_to_string(&cli.config).with_context(|| {
+        format!(
+            "não foi possível ler a configuração {}",
+            cli.config.display()
+        )
+    })?;
+    let mut cfg = Config::de_toml(&texto)
+        .with_context(|| format!("configuração inválida em {}", cli.config.display()))?;
+    if let Some(m) = cli.mercado {
+        cfg.mercado = match m {
+            MercadoArg::Spot => Mercado::Spot,
+            MercadoArg::Futuros => Mercado::Futuros,
+        };
+    }
+    if let Some(t) = &cli.timeframe {
+        cfg.timeframe = Timeframe::novo(t)?;
+    }
+    cfg.validar()?;
+    Ok(cfg)
+}
+
+/// Número como o Python imprime um float: sem zeros à direita, mas com ao menos uma casa.
+fn num(d: Decimal) -> String {
+    let s = d.normalize().to_string();
+    if s.contains('.') { s } else { format!("{s}.0") }
+}
+
+const CABECALHO: [&str; 8] = [
+    "par",
+    "retorno_%",
+    "buy&hold_%",
+    "operacoes",
+    "acerto_%",
+    "fator_lucro",
+    "drawdown_max_%",
+    "taxas",
+];
+
+fn linha(r: &Resumo) -> [String; 8] {
+    [
+        r.par.clone(),
+        num(r.retorno_pct),
+        num(r.buy_hold_pct),
+        r.operacoes.to_string(),
+        num(r.acerto_pct),
+        r.fator_lucro.map(num).unwrap_or_default(),
+        num(r.drawdown_max_pct),
+        num(r.taxas),
+    ]
+}
+
+fn gravar(caminho: &Path, resumos: &[Resumo]) -> Result<()> {
+    if let Some(pasta) = caminho.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(pasta)
+            .with_context(|| format!("não foi possível criar {}", pasta.display()))?;
+    }
+    let mut w = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::Any(b'\n'))
+        .from_path(caminho)
+        .with_context(|| format!("não foi possível gravar {}", caminho.display()))?;
+    w.write_record(CABECALHO)?;
+    for r in resumos {
+        w.write_record(linha(r))?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+fn imprimir(resumos: &[Resumo]) {
+    let linhas: Vec<[String; 8]> = resumos.iter().map(linha).collect();
+    let largura: Vec<usize> = (0..8)
+        .map(|i| {
+            linhas
+                .iter()
+                .map(|l| l[i].chars().count())
+                .chain([CABECALHO[i].chars().count()])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let fmt = |cols: Vec<&str>| {
+        cols.iter()
+            .zip(&largura)
+            .enumerate()
+            .map(|(i, (c, w))| {
+                if i == 0 {
+                    format!("{c:<w$}")
+                } else {
+                    format!("{c:>w$}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ")
+    };
+    println!("{}", fmt(CABECALHO.to_vec()));
+    for l in &linhas {
+        println!("{}", fmt(l.iter().map(String::as_str).collect()));
+    }
+}
+
+fn backtest(cfg: &Config, csv: Option<&Path>, saida: &Path) -> Result<()> {
+    let Some(csv) = csv else {
+        bail!(
+            "informe --csv com o histórico de candles; o download direto da Binance chega na R6 \
+             (este comando roda só offline)"
+        );
+    };
+    let candles = carregar_csv(csv, cfg.timeframe)?;
+    let e = &cfg.estrategia;
+    let filtro = if e.filtro_tendencia {
+        format!(" | filtro EMA {}", e.ema_tendencia)
+    } else {
+        String::new()
+    };
     println!(
-        "autotrade {}: nenhum subcomando implementado ainda",
-        env!("CARGO_PKG_VERSION")
+        "Backtest {} | {} | {} candles | EMA {}/{}{filtro} | {}",
+        cfg.mercado,
+        cfg.timeframe,
+        candles.len(),
+        e.ema_rapida,
+        e.ema_lenta,
+        csv.display()
     );
+    let par = csv.display().to_string();
+    let r = rodar(
+        &candles,
+        &EmaCross::de_config(e)?,
+        &Parametros::de_config(cfg),
+        &par,
+    )?;
+    let resumos = [r.resumo().arredondado()];
+    imprimir(&resumos);
+    gravar(saida, &resumos)?;
+    println!("Resumo gravado em {}", saida.display());
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let cfg = carregar_config(&cli)?;
+    match &cli.comando {
+        Comando::Backtest { csv, saida } => backtest(&cfg, csv.as_deref(), saida),
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn numeros_como_no_python() {
+        let d = |s: &str| Decimal::from_str(s).unwrap();
+        assert_eq!(num(d("50")), "50.0");
+        assert_eq!(num(d("33.30")), "33.3");
+        assert_eq!(num(d("-6.76")), "-6.76");
+        assert_eq!(num(d("0")), "0.0");
+    }
 }
