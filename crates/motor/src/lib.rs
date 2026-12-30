@@ -1,3 +1,28 @@
 //! Laço ao vivo, emissor, reconciliador e paper.
 //!
-//! Crate vazio criado na R0.D2; o conteúdo chega nas frentes seguintes (SPEC-005).
+//! Hoje: o emissor de ordens (R4.D3). Só o emissor chama [`Exchange::criar_ordem`], uma vez
+//! por decisão, depois de gravar `EM_ENVIO`; nada aqui reenvia criação ou cancelamento.
+//!
+//! [`Exchange::criar_ordem`]: autotrade_exchange::Exchange::criar_ordem
+
+pub mod emissor;
+
+pub use emissor::{
+    Decisao, Finalidade, PedidoEmissao, ResultadoEmissao, client_order_id, decision_id, emitir,
+};
+
+use autotrade_armazenamento::ErroArmazenamento;
+use autotrade_dominio::ErroDominio;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ErroMotor {
+    #[error(transparent)]
+    Armazenamento(#[from] ErroArmazenamento),
+    #[error(transparent)]
+    Dominio(#[from] ErroDominio),
+    #[error("decisão inválida: {0}")]
+    DecisaoInvalida(String),
+    /// A corretora respondeu sobre outra ordem ou conta: nada foi gravado da resposta.
+    #[error("resposta inconsistente da corretora: {0}")]
+    RespostaInconsistente(String),
+}

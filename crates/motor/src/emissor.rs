@@ -1,0 +1,344 @@
+//! Emissor: transforma uma decisão em, no máximo, um envio à corretora (SPEC-003 R1–R5).
+//!
+//! 1. `decision_id` determinístico a partir da decisão; `client_order_id` derivado dele.
+//! 2. Intenção (e reserva) gravadas em `PREPARADA`. Se a decisão já existe, nada é enviado de
+//!    novo; só uma intenção ainda em `PREPARADA` (queda antes de `EM_ENVIO`, sem rede) segue.
+//! 3. `EM_ENVIO` e a tentativa gravados na mesma transação, **antes** da rede.
+//! 4. Uma chamada a `criar_ordem`. Resposta → estado da corretora; recusa → `REJEITADA`;
+//!    resultado desconhecido → `INCERTA` (vai para a reconciliação); limite de taxa → nada foi
+//!    enviado, `REJEITADA`. Nenhum caminho chama `criar_ordem` de novo.
+//!
+//! Se o processo cair entre o envio e a gravação da resposta, a intenção fica em `EM_ENVIO` e
+//! o reconciliador (R4.D4) a resolve consultando por `client_order_id`.
+
+use autotrade_armazenamento::{Banco, ErroArmazenamento, NovaReserva, ResultadoEnvio};
+use autotrade_dominio::{
+    Ambiente, ClientOrderId, DateTime, Decimal, DecisionId, EstadoOrdem, Intencao, LadoOrdem,
+    Mercado, NovaIntencao, Simbolo, TipoOrdem, Utc,
+};
+use autotrade_exchange::{ErroEnvio, Exchange, PedidoOrdem, RespostaOrdem};
+use sha2::{Digest, Sha256};
+
+use crate::ErroMotor;
+
+/// Versão da derivação. Mudar a fórmula exige nova versão: decisões já gravadas continuam com
+/// os ids antigos, e um id recalculado diferente após reinício não pode gerar novo envio.
+const VERSAO_DERIVACAO: &str = "v1";
+/// Prefixo do `client_order_id` (identifica ordens do robô e a versão da derivação).
+const PREFIXO_CLIENT_ID: &str = "lat1-";
+/// Limite do `newClientOrderId` (doc oficial da Binance de futuros USDⓈ-M, conferida em
+/// 29/12/2026: `^[\.A-Z\:/a-z0-9_-]{1,36}$`).
+const TAMANHO_CLIENT_ID: usize = 36;
+
+/// Para que serve a ordem. Faz parte da chave: no mesmo candle e lado podem existir saída de
+/// uma posição e entrada da oposta, ou entrada e stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Finalidade {
+    Entrada,
+    Saida,
+    Stop,
+}
+
+impl Finalidade {
+    fn texto(self) -> &'static str {
+        match self {
+            Finalidade::Entrada => "entrada",
+            Finalidade::Saida => "saida",
+            Finalidade::Stop => "stop",
+        }
+    }
+}
+
+/// O que identifica uma decisão.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decisao {
+    pub ambiente: Ambiente,
+    pub conta: String,
+    pub mercado: Mercado,
+    pub simbolo: Simbolo,
+    /// Abertura do candle fechado que gerou a decisão.
+    pub candle_em: DateTime<Utc>,
+    pub lado: LadoOrdem,
+    pub finalidade: Finalidade,
+}
+
+fn instante_ms(t: DateTime<Utc>) -> String {
+    t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+/// `decision_id` = `v1|ambiente|conta|mercado|BASE/COTACAO|candle (UTC, ms)|lado|finalidade`.
+pub fn decision_id(d: &Decisao) -> Result<DecisionId, ErroMotor> {
+    let conta_ok = !d.conta.is_empty()
+        && d.conta
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if !conta_ok {
+        return Err(ErroMotor::DecisaoInvalida(format!(
+            "conta deve ter só letras, dígitos, '_', '-' ou '.': {:?}",
+            d.conta
+        )));
+    }
+    let ambiente = match d.ambiente {
+        Ambiente::Demo => "demo",
+        Ambiente::Producao => "producao",
+    };
+    let lado = match d.lado {
+        LadoOrdem::Compra => "compra",
+        LadoOrdem::Venda => "venda",
+    };
+    let s = format!(
+        "{VERSAO_DERIVACAO}|{ambiente}|{}|{}|{}|{}|{lado}|{}",
+        d.conta,
+        d.mercado,
+        d.simbolo,
+        instante_ms(d.candle_em),
+        d.finalidade.texto()
+    );
+    DecisionId::novo(s).map_err(|e| ErroMotor::DecisaoInvalida(e.to_string()))
+}
+
+/// `client_order_id` = `lat1-` + os primeiros 31 dígitos hexadecimais do SHA-256 do
+/// `decision_id` (36 caracteres, só `[a-z0-9-]`).
+pub fn client_order_id(d: &DecisionId) -> Result<ClientOrderId, ErroMotor> {
+    let hash = Sha256::digest(d.como_str().as_bytes());
+    let mut s = String::with_capacity(TAMANHO_CLIENT_ID);
+    s.push_str(PREFIXO_CLIENT_ID);
+    for b in hash.iter() {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s.truncate(TAMANHO_CLIENT_ID);
+    Ok(ClientOrderId::novo(s)?)
+}
+
+/// Tudo o que o emissor precisa para uma ordem.
+#[derive(Debug, Clone)]
+pub struct PedidoEmissao {
+    pub decisao: Decisao,
+    pub tipo: TipoOrdem,
+    pub qtd: Decimal,
+    pub reduzir_apenas: bool,
+    pub versao_politica: String,
+    pub reserva: Option<NovaReserva>,
+}
+
+/// O que aconteceu com a emissão.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultadoEmissao {
+    /// A corretora respondeu com a ordem; `estado` é o estado local gravado.
+    Aceita {
+        decision_id: DecisionId,
+        estado: EstadoOrdem,
+        fills_novos: usize,
+    },
+    /// Recusa definitiva → `REJEITADA`.
+    Rejeitada {
+        decision_id: DecisionId,
+        codigo: i64,
+        motivo: String,
+    },
+    /// Sem saber se a ordem existe → `INCERTA`; o reconciliador decide.
+    Incerta {
+        decision_id: DecisionId,
+        motivo: String,
+    },
+    /// Limite de taxa: nada foi enviado; a decisão morre em `REJEITADA` e não é reenviada.
+    NaoEnviada {
+        decision_id: DecisionId,
+        tentar_apos: std::time::Duration,
+    },
+    /// A decisão já tinha sido enviada (ou está sendo): nenhuma chamada à corretora.
+    JaExistia {
+        decision_id: DecisionId,
+        estado: EstadoOrdem,
+    },
+}
+
+/// A resposta fala da ordem e da conta desta intenção? Se não, nada é gravado a partir dela
+/// e a intenção fica em `EM_ENVIO` para o reconciliador.
+fn conferir_resposta(i: &Intencao, r: &RespostaOrdem) -> Result<(), ErroMotor> {
+    let o = &r.ordem;
+    if o.client_order_id != *i.client_order_id() || o.simbolo != *i.simbolo() {
+        return Err(ErroMotor::RespostaInconsistente(format!(
+            "resposta da ordem {} em {} para a intenção {}",
+            o.client_order_id.como_str(),
+            o.simbolo,
+            i.decision_id().como_str()
+        )));
+    }
+    for f in &r.fills {
+        if f.ambiente != i.ambiente()
+            || f.conta != i.conta()
+            || f.mercado != i.mercado()
+            || f.simbolo != *i.simbolo()
+            || f.client_order_id != *i.client_order_id()
+        {
+            return Err(ErroMotor::RespostaInconsistente(format!(
+                "fill {} não é desta intenção ({})",
+                f.id_negocio,
+                i.decision_id().como_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ja_existia(banco: &Banco, did: &DecisionId) -> Result<ResultadoEmissao, ErroMotor> {
+    let estado = banco
+        .intencao(did)?
+        .map(|g| g.intencao.estado())
+        .ok_or_else(|| ErroArmazenamento::NaoEncontrada(did.como_str().to_owned()))?;
+    Ok(ResultadoEmissao::JaExistia {
+        decision_id: did.clone(),
+        estado,
+    })
+}
+
+/// Emite a decisão: no máximo uma chamada a `criar_ordem` por `decision_id`, em qualquer
+/// número de chamadas, processos ou reinícios.
+pub fn emitir(
+    banco: &mut Banco,
+    exchange: &dyn Exchange,
+    venue: &str,
+    pedido: &PedidoEmissao,
+    agora: DateTime<Utc>,
+) -> Result<ResultadoEmissao, ErroMotor> {
+    match preparar(banco, venue, pedido, agora)? {
+        Preparo::Pronta(i) => enviar(banco, exchange, &i, agora),
+        Preparo::JaExistia(r) => Ok(r),
+    }
+}
+
+/// Resultado da etapa de gravação.
+enum Preparo {
+    /// Intenção em `PREPARADA`, pronta para `enviar`.
+    Pronta(Intencao),
+    JaExistia(ResultadoEmissao),
+}
+
+/// Etapa 1–2: deriva os ids e grava a intenção. Separada de [`enviar`] para os testes
+/// reproduzirem, em ordem fixa, dois emissores que leem a mesma intenção em `PREPARADA`.
+fn preparar(
+    banco: &mut Banco,
+    venue: &str,
+    pedido: &PedidoEmissao,
+    agora: DateTime<Utc>,
+) -> Result<Preparo, ErroMotor> {
+    let did = decision_id(&pedido.decisao)?;
+    let nova = Intencao::nova(NovaIntencao {
+        decision_id: did.clone(),
+        client_order_id: client_order_id(&did)?,
+        ambiente: pedido.decisao.ambiente,
+        conta: pedido.decisao.conta.clone(),
+        mercado: pedido.decisao.mercado,
+        simbolo: pedido.decisao.simbolo.clone(),
+        lado: pedido.decisao.lado,
+        tipo: pedido.tipo,
+        qtd: pedido.qtd,
+        reduzir_apenas: pedido.reduzir_apenas,
+        versao_politica: pedido.versao_politica.clone(),
+        criada_em: agora,
+    })?;
+
+    // 2. Grava a intenção. Se já existe, vale a gravada (a primeira decisão).
+    match banco.inserir_intencao(venue, &nova, pedido.reserva.as_ref()) {
+        Ok(()) => Ok(Preparo::Pronta(nova)),
+        Err(ErroArmazenamento::Duplicada(_)) => match banco.intencao(&did)? {
+            Some(g) if g.intencao.estado() == EstadoOrdem::Preparada && g.venue == venue => {
+                Ok(Preparo::Pronta(g.intencao))
+            }
+            _ => Ok(Preparo::JaExistia(ja_existia(banco, &did)?)),
+        },
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Etapa 3–4: `EM_ENVIO` antes da rede e uma chamada a `criar_ordem`.
+fn enviar(
+    banco: &mut Banco,
+    exchange: &dyn Exchange,
+    intencao: &Intencao,
+    agora: DateTime<Utc>,
+) -> Result<ResultadoEmissao, ErroMotor> {
+    let did = intencao.decision_id().clone();
+
+    // 3. EM_ENVIO antes da rede. Falha aqui = outro emissor já começou: não envia.
+    match banco.iniciar_envio(&did, agora) {
+        Ok(()) => {}
+        Err(ErroArmazenamento::Dominio(_) | ErroArmazenamento::Duplicada(_)) => {
+            return ja_existia(banco, &did);
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    // 4. Uma chamada. Daqui em diante, erro de gravação deixa a intenção em EM_ENVIO para o
+    //    reconciliador; nunca volta à corretora.
+    let resposta = exchange.criar_ordem(&PedidoOrdem::da_intencao(intencao));
+    match resposta {
+        Ok(r) => {
+            conferir_resposta(intencao, &r)?;
+            banco.concluir_envio(&did, ResultadoEnvio::Aceita, "", agora)?;
+            banco.gravar_ordem(
+                &did,
+                Some(&r.ordem.id_externo),
+                r.ordem.qtd_executada,
+                agora,
+            )?;
+            let mut fills_novos = 0;
+            for f in &r.fills {
+                if banco.registrar_fill(f)? {
+                    fills_novos += 1;
+                }
+            }
+            let destino = r.ordem.estado.estado_local();
+            if EstadoOrdem::EmEnvio.pode_ir_para(destino) {
+                banco.transicionar(&did, destino, agora)?;
+                Ok(ResultadoEmissao::Aceita {
+                    decision_id: did,
+                    estado: destino,
+                    fills_novos,
+                })
+            } else {
+                // Ex.: EXPIRADA logo na resposta. A SPEC-003 não tem EM_ENVIO → EXPIRADA;
+                // a reconciliação confirma pela consulta.
+                banco.transicionar(&did, EstadoOrdem::Incerta, agora)?;
+                Ok(ResultadoEmissao::Incerta {
+                    decision_id: did,
+                    motivo: format!("resposta com estado {destino}, sem transição direta"),
+                })
+            }
+        }
+        Err(ErroEnvio::Rejeitada { codigo, motivo }) => {
+            banco.concluir_envio(&did, ResultadoEnvio::Rejeitada, &motivo, agora)?;
+            banco.transicionar(&did, EstadoOrdem::Rejeitada, agora)?;
+            Ok(ResultadoEmissao::Rejeitada {
+                decision_id: did,
+                codigo,
+                motivo,
+            })
+        }
+        Err(ErroEnvio::ResultadoDesconhecido(motivo)) => {
+            banco.concluir_envio(&did, ResultadoEnvio::Desconhecido, &motivo, agora)?;
+            banco.transicionar(&did, EstadoOrdem::Incerta, agora)?;
+            Ok(ResultadoEmissao::Incerta {
+                decision_id: did,
+                motivo,
+            })
+        }
+        Err(ErroEnvio::LimiteTaxa { tentar_apos }) => {
+            banco.concluir_envio(
+                &did,
+                ResultadoEnvio::LimiteTaxa,
+                &format!("tentar após {tentar_apos:?}"),
+                agora,
+            )?;
+            banco.transicionar(&did, EstadoOrdem::Rejeitada, agora)?;
+            Ok(ResultadoEmissao::NaoEnviada {
+                decision_id: did,
+                tentar_apos,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod testes;

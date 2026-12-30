@@ -11,3 +11,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+autotrade-dominio.workspace = true
+autotrade-exchange.workspace = true
+autotrade-armazenamento.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
