@@ -55,7 +55,8 @@ Regra: só `binance` conhece HTTP; só `motor` (emissor) chama `Exchange::criar_
 ```rust
 pub trait Estrategia {
     /// Recebe só candles FECHADOS; devolve um sinal por candle, sem olhar candles futuros.
-    fn sinais(&self, candles: &[Candle]) -> Vec<SaidaSinal>; // sinal, permite_long, permite_short
+    /// Candle com `fechado == false` é recusado com `ErroEstrategia::CandleAberto { indice }`.
+    fn sinais(&self, candles: &[Candle]) -> Result<Vec<SaidaSinal>, ErroEstrategia>; // sinal, permite_long, permite_short
 }
 
 pub trait Exchange {

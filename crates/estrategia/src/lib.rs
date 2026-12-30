@@ -400,6 +400,96 @@ mod testes {
         );
     }
 
+    // ---- empate exato (revisão R2.D2) ----
+    // Os dados de paridade nunca têm empate; aqui a série constante faz as EMAs ficarem
+    // exatamente iguais ao fechamento (graças ao "pular quando igual" da R2.D1). No Python, empate
+    // conta como "não acima" (`>` estrito) e não permite entrada no filtro (close == EMA). Os
+    // valores esperados foram conferidos rodando `calcular_sinais` da referência nestas séries.
+
+    /// Candles fechados de 1h com abertura = máxima = mínima = fechamento.
+    fn candles_de_fechamentos(fechamentos: &[f64]) -> Vec<Candle> {
+        let inicio: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        fechamentos
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let ab = inicio + uma_hora() * i as i32;
+                let p = d(&format!("{f:.2}"));
+                Candle::novo(ab, ab + uma_hora(), p, p, p, p, d("1"), true).unwrap()
+            })
+            .collect()
+    }
+
+    fn com_cauda(cauda: &[f64]) -> Vec<f64> {
+        let mut v = vec![100.0; 300];
+        v.extend_from_slice(cauda);
+        v
+    }
+
+    #[test]
+    fn empate_serie_constante_sem_sinal() {
+        let linhas = EmaCross::nova(9, 21, None)
+            .unwrap()
+            .calcular(&candles_de_fechamentos(&[100.0; 300]))
+            .unwrap();
+        // pré-condição: empate EXATO em todos os candles com as duas EMAs
+        for l in &linhas[20..] {
+            assert_eq!((l.ema_rapida, l.ema_lenta), (Some(100.0), Some(100.0)));
+        }
+        assert!(linhas.iter().all(|l| l.saida.sinal == Sinal::Nada));
+    }
+
+    #[test]
+    fn empate_conta_como_nao_acima() {
+        let e = EmaCross::nova(9, 21, None).unwrap();
+        // constante e depois queda: empate já era "não acima", então cair não é cruzamento
+        let queda = e
+            .sinais(&candles_de_fechamentos(&com_cauda(&[
+                99.0, 98.0, 97.0, 96.0, 95.0,
+            ])))
+            .unwrap();
+        assert!(
+            queda.iter().all(|s| s.sinal == Sinal::Nada),
+            "queda depois do empate não gera venda"
+        );
+        // constante e depois alta: sai de "não acima" para "acima" → uma compra, no 1º candle de alta
+        let alta = e
+            .sinais(&candles_de_fechamentos(&com_cauda(&[
+                101.0, 102.0, 103.0, 104.0, 105.0,
+            ])))
+            .unwrap();
+        let sinais: Vec<_> = alta
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.sinal != Sinal::Nada)
+            .map(|(i, s)| (i, s.sinal))
+            .collect();
+        assert_eq!(sinais, vec![(300, Sinal::Compra)]);
+    }
+
+    #[test]
+    fn empate_com_filtro_nao_permite_entrada() {
+        let linhas = EmaCross::nova(9, 21, Some(200))
+            .unwrap()
+            .calcular(&candles_de_fechamentos(&[100.0; 300]))
+            .unwrap();
+        for l in &linhas[199..] {
+            assert_eq!(
+                l.ema_tendencia,
+                Some(100.0),
+                "pré-condição: close == EMA 200 exatamente"
+            );
+            assert!(
+                !l.saida.permite_long,
+                "close == EMA de tendência não permite long"
+            );
+            assert!(
+                !l.saida.permite_short,
+                "close == EMA de tendência não permite short"
+            );
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
         // SPEC-001 R3: alterar o último candle não altera nenhum sinal anterior.
