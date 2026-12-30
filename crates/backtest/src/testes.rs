@@ -495,3 +495,78 @@ fn rodar_usa_a_estrategia() {
         Err(ErroBacktest::Estrategia(_))
     ));
 }
+
+// ---------- ajuste da revisão R3.D1: níveis exatos e último ponto da curva ----------
+
+#[test]
+fn stop_exatamente_no_nivel_conta_vendido() {
+    // vendido em 100, stop 103; máxima == 103 (`>=`, como no Python)
+    let c = [
+        parado(0, "100"),
+        parado(1, "100"),
+        k(2, "100", "103", "99", "101"),
+    ];
+    let r = rodar_sim(&c, &[VENDA, NADA, NADA], &sem_custos(Mercado::Futuros));
+    assert_eq!(
+        (unica(&r).motivo, unica(&r).saida),
+        (MotivoSaida::Stop, d("103"))
+    );
+}
+
+#[test]
+fn alvo_exatamente_no_nivel_conta_comprado() {
+    // comprado em 100, alvo 106; máxima == 106
+    let c = [
+        parado(0, "100"),
+        parado(1, "100"),
+        k(2, "100", "106", "99", "105"),
+    ];
+    let r = rodar_sim(&c, &[COMPRA, NADA, NADA], &sem_custos(Mercado::Spot));
+    assert_eq!(
+        (unica(&r).motivo, unica(&r).saida),
+        (MotivoSaida::Alvo, d("106"))
+    );
+}
+
+#[test]
+fn alvo_exatamente_no_nivel_conta_vendido() {
+    // vendido em 100, alvo 94; mínima == 94
+    let c = [
+        parado(0, "100"),
+        parado(1, "100"),
+        k(2, "100", "101", "94", "95"),
+    ];
+    let r = rodar_sim(&c, &[VENDA, NADA, NADA], &sem_custos(Mercado::Futuros));
+    assert_eq!(
+        (unica(&r).motivo, unica(&r).saida),
+        (MotivoSaida::Alvo, d("94"))
+    );
+}
+
+#[test]
+fn fim_do_teste_atualiza_o_ultimo_ponto_da_curva() {
+    // Com taxa e slippage, sair no fim custa mais que a marcação a mercado. O último ponto é o
+    // pior da curva, então o drawdown muda se ele não for trocado pelo capital final.
+    let mut p = sem_custos(Mercado::Spot);
+    p.taxa_pct = d("0.10");
+    p.slippage_pct = d("0.05");
+    p.risco.take_profit_pct = None;
+    let c = [
+        parado(0, "100"),
+        k(1, "100", "105", "99.5", "105"),
+        k(2, "105", "105", "100", "100"),
+    ];
+    let r = rodar_sim(&c, &[COMPRA, NADA, NADA], &p);
+    let o = unica(&r);
+    assert_eq!(o.motivo, MotivoSaida::FimDoTeste);
+    let (pico, ultimo) = (r.curva[0].1, r.curva[1].1);
+    assert_eq!(ultimo, r.capital_final, "último ponto = capital final");
+    // marcação sem a saída seria capital antes da saída + qtd * (100 − entrada); o final é menor
+    let marcado =
+        p.capital_inicial - o.qtd * o.entrada * d("0.001") + o.qtd * (d("100") - o.entrada);
+    assert!(r.capital_final < marcado);
+    assert_eq!(
+        r.resumo().drawdown_max_pct,
+        (r.capital_final / pico - Decimal::ONE) * d("100")
+    );
+}
