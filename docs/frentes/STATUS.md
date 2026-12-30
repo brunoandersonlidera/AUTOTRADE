@@ -8,9 +8,9 @@ nasce em Rust. Arquitetura: [SPEC-005](../../specs/SPEC-005-arquitetura-rust.md)
 | Frente | Título | Marco | Estado | Revisão |
 |---|---|---|---|---|
 | F0 | Git e linha de base (Python) | — | **CONCLUÍDA PARCIAL** (git + commit + .venv feitos; resto absorvido pela R0) | — |
-| R0 | Reorganizar: Python vira referência, workspace Cargo, arquivos de paridade | base | **APROVADO** (R0.D4 pendente: arquivos com alvo de 6%) | R0.D1, R0.D2, R0.D3 APROVADO |
-| R1 | Domínio e configuração | base | **EM REVISÃO** (R1.D1, R1.D2 entregues; R0.D4 entregue) | — |
-| R2 | Indicadores e EMA Cross com paridade | base | aguardando R1 | — |
+| R0 | Reorganizar: Python vira referência, workspace Cargo, arquivos de paridade | base | **APROVADO** | R0.D1–R0.D4 APROVADO |
+| R1 | Domínio e configuração | base | **APROVADO** | R1.D1, R1.D2 APROVADO |
+| R2 | Indicadores e EMA Cross com paridade | base | **A FAZER** | — |
 | R3 | Backtest e CLI `backtest` com paridade | base / C | aguardando R2 | — |
 | R4 | Exchange falsa, armazenamento SQLite e ciclo de ordens | **A** | aguardando R3 | — |
 | R5 | Risco e reserva transacional | **A** | aguardando R4 | — |
@@ -18,7 +18,8 @@ nasce em Rust. Arquitetura: [SPEC-005](../../specs/SPEC-005-arquitetura-rust.md)
 | R7 | Motor ao vivo: paper, fills, conciliação, CLI `paper`/`real` | **A** / D | aguardando R6 | — |
 | R8 | Futuros USDⓈ-M | — | aguardando R7 | — |
 | R9 | Fechamento e documentação | — | aguardando R8 | — |
-| G0 | Publicar no GitHub (público, MIT) | — | **EM REVISÃO** — bloqueado: remoto SHA-256 × local SHA-1 (ver entrega G0.D1) | — |
+| W0–W5 | Web3: leitura e operação on-chain (SPEC-006, proposta) | — | aguardando R7 e decisão do dono (uso e redes) | — |
+| G0 | Publicar no GitHub (público, MIT) | — | **APROVADO** (publicado em main bffdc7e, origin HTTPS) | G0.D1 APROVADO |
 
 Estados: A FAZER · EM ANDAMENTO · EM REVISÃO · AJUSTAR · APROVADO.
 O dev muda para EM ANDAMENTO / EM REVISÃO; só o revisor marca APROVADO ou AJUSTAR.

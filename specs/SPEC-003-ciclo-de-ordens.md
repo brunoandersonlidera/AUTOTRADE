@@ -15,6 +15,7 @@ mesmo com timeout, queda e reinício.
 ## Estados locais
 `PREPARADA → EM_ENVIO → (ABERTA | PARCIAL | PREENCHIDA | REJEITADA | INCERTA)`,
 `INCERTA → (ABERTA | PARCIAL | PREENCHIDA | REJEITADA | EM_CONCILIACAO)`,
+`EM_CONCILIACAO → (ABERTA | PARCIAL | PREENCHIDA | CANCELADA | EXPIRADA | REJEITADA)` (ver R13),
 `ABERTA/PARCIAL → (PREENCHIDA | CANCELADA | EXPIRADA)`.
 
 ```mermaid
@@ -23,6 +24,7 @@ stateDiagram-v2
     PREPARADA --> EM_ENVIO: persistido antes da rede
     EM_ENVIO --> ABERTA: ACK
     EM_ENVIO --> PREENCHIDA: ACK com fill total
+    EM_ENVIO --> PARCIAL: ACK com fill parcial
     EM_ENVIO --> REJEITADA: erro definitivo
     EM_ENVIO --> INCERTA: timeout / 5xx / queda
     INCERTA --> ABERTA: achada por clientOrderId
@@ -34,6 +36,10 @@ stateDiagram-v2
     ABERTA --> CANCELADA
     PARCIAL --> CANCELADA
     ABERTA --> EXPIRADA
+    PARCIAL --> EXPIRADA
+    EM_CONCILIACAO --> ABERTA: ordem achada depois
+    EM_CONCILIACAO --> PREENCHIDA: ordem achada com fills
+    EM_CONCILIACAO --> REJEITADA: só por confirmação do operador
     PREENCHIDA --> [*]
     CANCELADA --> [*]
     REJEITADA --> [*]
@@ -52,6 +58,13 @@ stateDiagram-v2
 - R10. Taxa em terceiro ativo gera lançamento próprio.
 - R11. `fechar` em futuros NÃO DEVE cancelar ordens que o robô não criou (substituir `cancel_all_orders` por cancelamento por id).
 - R12. Um único emissor ativo (token de geração); worker antigo não envia.
+- R13. `EM_CONCILIACAO` sai para o estado que a exchange mostrar (ABERTA, PARCIAL, PREENCHIDA,
+  CANCELADA, EXPIRADA) quando uma consulta posterior **encontrar** a ordem — encontrar é prova.
+  A saída para `REJEITADA` (ausência) só acontece por comando auditado do operador, porque
+  consultas negativas não provam ausência. Nunca sai para `EM_ENVIO`. Enquanto houver intenção em
+  `EM_CONCILIACAO`, o símbolo fica bloqueado para novas entradas. (Decisão do revisor, 30/12/2026.)
+- R14. Repetir o mesmo estado é neutro (eventos idempotentes), exceto `PREPARADA` e `EM_ENVIO`,
+  que não podem se repetir.
 
 ## Critérios de aceite (testes com exchange falsa)
 1. Timeout após aceite + reinício → 1 envio, 1 posição, reserva preservada até confirmação.

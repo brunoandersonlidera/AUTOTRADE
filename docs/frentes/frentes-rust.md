@@ -62,6 +62,9 @@ reproduzível (rodar duas vezes dá arquivos idênticos).
 - **R3.D1** — Crate `autotrade-backtest` com as regras de `robo/backtest.py` (execução na abertura
   seguinte, stop antes de alvo, gap, taxas e slippage na entrada e saída, spot só comprado, futuros
   viram a mão). Métricas: retorno, buy & hold, operações, acerto, fator de lucro, drawdown, taxas.
+- **R3.D1 (testes obrigatórios)** — com candles montados à mão: stop e alvo tocados no mesmo
+  candle (vence o stop) e alvo executado no gap (`max(abertura, alvo)` no long). Os dados de
+  paridade não têm esses casos (revisão R0.D4).
 - **R3.D2** — Paridade com `backtest_*.json`: mesmas operações (ts, lado, motivo) e métricas com
   diferença < 0,01 ponto percentual.
 - **R3.D3** — Binário `autotrade` (`clap`): `autotrade backtest --csv arquivo.csv` e
@@ -78,7 +81,9 @@ Spec: SPEC-003. Skill: `/lidera-trade-ordens`.
   filtro, aceitar com fill parcial, contar chamadas.
 - **R4.D2** — Crate `autotrade-armazenamento` (`rusqlite`, WAL, migrações versionadas): tabelas
   `intencoes`, `tentativas_envio`, `ordens`, `fills`, `reservas`, `lancamentos`, `cursores`.
-  Decimais como TEXT. Transições validadas pelo domínio.
+  Decimais como TEXT. Transições validadas pelo domínio. **Previsão Web3 (SPEC-006)**: colunas
+  genéricas `venue` (corretora ou rede), `conta` e `id_externo` (texto) na chave de deduplicação,
+  sem nomes da Binance; `client_order_id` é um tipo de `id_externo`.
 - **R4.D3** — Emissor: `decision_id` determinístico (ambiente + conta + mercado + símbolo + ts do
   candle + lado) e `client_order_id` derivado (conferir na doc oficial da Binance o formato aceito e
   anotar a data). Grava `EM_ENVIO` antes da rede; timeout → `INCERTA`; nunca reenvia.
@@ -93,7 +98,8 @@ Spec: SPEC-003. Skill: `/lidera-trade-ordens`.
 
 Skill: `/lidera-trade-risco`. Spec: SPEC-002.
 - **R5.D1** — Crate `autotrade-risco`: tamanho de posição, stop, alvo (paridade com
-  `robo/risco.py`), limites de posições e perda diária.
+  `robo/risco.py`), limites de posições e perda diária. Orçamento e limites indexados por `venue`
+  (previsão Web3, SPEC-006).
 - **R5.D2** — Reserva na mesma transação da intenção (`BEGIN IMMEDIATE`); liberação em rejeição,
   conversão em preenchimento, liberação parcial em cancelamento.
 - **R5.D3** — Teste de concorrência real: duas threads pedem 60 com orçamento 100 → uma reserva só
@@ -137,3 +143,24 @@ marcação, funding registrado. Testes com servidor falso.
 - No computador local: `cargo test --workspace`, `autotrade backtest --csv`, `autotrade paper`
   por ~5 minutos com logs (sem dados privados).
 - Sem afirmação de aptidão para dinheiro real.
+
+---
+
+# Frentes Web3 (propostas, depois da R7) — SPEC-006
+
+Só começam depois da R7 aprovada e de o dono responder os pontos em aberto da SPEC-006 (uso e
+lista de redes). A ordem abaixo é a proposta; pode mudar com a resposta.
+
+- **W0 — Decisão e base**: confirmar uso e redes; crate `autotrade-onchain` com tipos (`Cadeia`,
+  `Endereco`, `Token`, `Montante` em 256 bits, `TxId`) e trait `Rede`; conferir versões de `alloy`,
+  `solana-*` e `ruint`.
+- **W1 — Leitura EVM**: saldos, preços de pools e eventos em Ethereum, BNB Chain, Arbitrum, Base,
+  Polygon, Optimism e Avalanche C-Chain (mesmo código, parâmetros por rede). Testes com `anvil` e respostas gravadas.
+- **W2 — Leitura Solana**: saldos SPL e preços de pools; testes com `solana-test-validator`.
+- **W3 — Carteira e assinatura**: crate `autotrade-carteira` isolado, chave fora do motor, limites
+  de valor, lista fechada de contratos (SPEC-006 R1–R4).
+- **W4 — Escrita EVM em testnet** (só se o uso incluir operar ou transferir): swap/transferência
+  com intenção durável, nonce controlado, simulação antes do envio, reconciliação por hash.
+- **W5 — Escrita Solana em testnet**: idem para Solana.
+
+Ativação com fundos reais fica fora destas frentes, como no restante do projeto.

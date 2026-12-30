@@ -11,7 +11,7 @@ Cargo.toml                 workspace
 rust-toolchain.toml        stable + rustfmt + clippy
 config/autotrade.toml      configuração (sem chaves)
 crates/
-  dominio/                 autotrade-dominio      tipos, estados e transições
+  dominio/                 autotrade-dominio      tipos, estados e transições, config (sem I/O), credenciais
   indicadores/             autotrade-indicadores  EMA, SMA (lote e incremental)
   estrategia/              autotrade-estrategia   trait Estrategia, EmaCross
   risco/                   autotrade-risco        tamanho, stop, limites, reserva
