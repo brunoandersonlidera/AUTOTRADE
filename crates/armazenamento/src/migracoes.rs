@@ -153,8 +153,47 @@ CREATE TABLE cursores (
 "
 );
 
+/// R4.D4: histórico das consultas do reconciliador e comandos auditados do operador.
+const V2: &str = "
+CREATE TABLE consultas_reconciliacao (
+    id          INTEGER PRIMARY KEY,
+    intencao_id INTEGER NOT NULL REFERENCES intencoes (id),
+    resultado   TEXT NOT NULL CHECK (resultado IN ('ACHADA','NAO_ENCONTRADA','FALHOU')),
+    detalhe     TEXT,
+    em          TEXT NOT NULL
+);
+CREATE INDEX consultas_por_intencao ON consultas_reconciliacao (intencao_id, id);
+
+CREATE TRIGGER consultas_imutaveis BEFORE UPDATE ON consultas_reconciliacao
+BEGIN SELECT RAISE(ABORT, 'consultas são imutáveis'); END;
+CREATE TRIGGER consultas_nao_apaga BEFORE DELETE ON consultas_reconciliacao
+BEGIN SELECT RAISE(ABORT, 'consultas não são apagadas'); END;
+
+CREATE TABLE comandos_operador (
+    id          INTEGER PRIMARY KEY,
+    intencao_id INTEGER NOT NULL REFERENCES intencoes (id),
+    comando     TEXT NOT NULL CHECK (comando IN ('REJEITAR_EM_CONCILIACAO')),
+    autor       TEXT NOT NULL CHECK (length(trim(autor)) > 0),
+    motivo      TEXT NOT NULL CHECK (length(trim(motivo)) > 0),
+    em          TEXT NOT NULL
+);
+
+CREATE TRIGGER comandos_imutaveis BEFORE UPDATE ON comandos_operador
+BEGIN SELECT RAISE(ABORT, 'comandos do operador são imutáveis'); END;
+CREATE TRIGGER comandos_nao_apaga BEFORE DELETE ON comandos_operador
+BEGIN SELECT RAISE(ABORT, 'comandos do operador não são apagados'); END;
+
+-- R13: EM_CONCILIACAO → REJEITADA só com comando do operador registrado.
+CREATE TRIGGER conciliacao_rejeita_so_com_comando
+BEFORE UPDATE OF estado ON intencoes
+WHEN OLD.estado = 'EM_CONCILIACAO' AND NEW.estado = 'REJEITADA'
+     AND NOT EXISTS (SELECT 1 FROM comandos_operador
+                     WHERE intencao_id = OLD.id AND comando = 'REJEITAR_EM_CONCILIACAO')
+BEGIN SELECT RAISE(ABORT, 'EM_CONCILIACAO → REJEITADA exige comando do operador'); END;
+";
+
 /// Migrações em ordem; versões começam em 1 e crescem de 1 em 1.
-pub(crate) const MIGRACOES: &[(i64, &str)] = &[(1, V1)];
+pub(crate) const MIGRACOES: &[(i64, &str)] = &[(1, V1), (2, V2)];
 
 pub(crate) fn ultima_versao() -> i64 {
     MIGRACOES.last().map_or(0, |(v, _)| *v)
@@ -170,6 +209,11 @@ pub(crate) fn versao_atual(conn: &Connection) -> Result<i64, ErroArmazenamento> 
 
 /// Aplica as migrações que faltam. Recusa banco gravado por versão mais nova do programa.
 pub(crate) fn migrar(conn: &mut Connection) -> Result<i64, ErroArmazenamento> {
+    migrar_ate(conn, ultima_versao())
+}
+
+/// Aplica as migrações até `alvo` (os testes usam para montar um banco antigo).
+pub(crate) fn migrar_ate(conn: &mut Connection, alvo: i64) -> Result<i64, ErroArmazenamento> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS migracoes (
              versao     INTEGER PRIMARY KEY,
@@ -181,7 +225,7 @@ pub(crate) fn migrar(conn: &mut Connection) -> Result<i64, ErroArmazenamento> {
     if banco > conhecida {
         return Err(ErroArmazenamento::EsquemaMaisNovo { banco, conhecida });
     }
-    for (versao, sql) in MIGRACOES {
+    for (versao, sql) in MIGRACOES.iter().filter(|(v, _)| *v <= alvo) {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Relido dentro da transação: outro processo pode ter migrado no meio do caminho.
         if versao_atual(&tx)? >= *versao {

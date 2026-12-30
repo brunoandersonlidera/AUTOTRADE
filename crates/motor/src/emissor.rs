@@ -1,7 +1,8 @@
 //! Emissor: transforma uma decisão em, no máximo, um envio à corretora (SPEC-003 R1–R5).
 //!
 //! 1. `decision_id` determinístico a partir da decisão; `client_order_id` derivado dele.
-//! 2. Intenção (e reserva) gravadas em `PREPARADA`. Se a decisão já existe, nada é enviado de
+//! 2. Entrada num símbolo bloqueado (intenção em `EM_CONCILIACAO`, R13) não é gravada nem
+//!    enviada (`Bloqueada`); saídas e stops seguem. Intenção (e reserva) gravadas em `PREPARADA`. Se a decisão já existe, nada é enviado de
 //!    novo; só uma intenção ainda em `PREPARADA` (queda antes de `EM_ENVIO`, sem rede) segue.
 //! 3. `EM_ENVIO` e a tentativa gravados na mesma transação, **antes** da rede.
 //! 4. Uma chamada a `criar_ordem`. Resposta → estado da corretora; recusa → `REJEITADA`;
@@ -146,6 +147,8 @@ pub enum ResultadoEmissao {
         decision_id: DecisionId,
         tentar_apos: std::time::Duration,
     },
+    /// Entrada num símbolo com intenção em `EM_CONCILIACAO` (R13): nada gravado nem enviado.
+    Bloqueada { decision_id: DecisionId },
     /// A decisão já tinha sido enviada (ou está sendo): nenhuma chamada à corretora.
     JaExistia {
         decision_id: DecisionId,
@@ -224,6 +227,14 @@ fn preparar(
     agora: DateTime<Utc>,
 ) -> Result<Preparo, ErroMotor> {
     let did = decision_id(&pedido.decisao)?;
+    let dec = &pedido.decisao;
+    if dec.finalidade == Finalidade::Entrada
+        && banco.simbolo_bloqueado(venue, dec.ambiente, &dec.conta, dec.mercado, &dec.simbolo)?
+    {
+        return Ok(Preparo::JaExistia(ResultadoEmissao::Bloqueada {
+            decision_id: did,
+        }));
+    }
     let nova = Intencao::nova(NovaIntencao {
         decision_id: did.clone(),
         client_order_id: client_order_id(&did)?,

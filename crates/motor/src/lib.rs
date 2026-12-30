@@ -1,14 +1,18 @@
 //! Laço ao vivo, emissor, reconciliador e paper.
 //!
-//! Hoje: o emissor de ordens (R4.D3). Só o emissor chama [`Exchange::criar_ordem`], uma vez
+//! Hoje: o emissor de ordens (R4.D3) e o reconciliador (R4.D4). Só o emissor chama [`Exchange::criar_ordem`], uma vez
 //! por decisão, depois de gravar `EM_ENVIO`; nada aqui reenvia criação ou cancelamento.
 //!
 //! [`Exchange::criar_ordem`]: autotrade_exchange::Exchange::criar_ordem
 
 pub mod emissor;
+pub mod reconciliador;
 
 pub use emissor::{
     Decisao, Finalidade, PedidoEmissao, ResultadoEmissao, client_order_id, decision_id, emitir,
+};
+pub use reconciliador::{
+    ItemReconciliacao, ParametrosReconciliacao, RelatorioReconciliacao, reconciliar,
 };
 
 use autotrade_armazenamento::ErroArmazenamento;

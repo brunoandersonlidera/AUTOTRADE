@@ -78,6 +78,7 @@ struct Estado {
     fila_criar: VecDeque<Comportamento>,
     fila_cancelar: VecDeque<Cancelamento>,
     consultas_falhando: u32,
+    consultas_limitadas: u32,
     consultas_ocultas: u32,
     precos: HashMap<Simbolo, Decimal>,
     regras: HashMap<Simbolo, RegrasSimbolo>,
@@ -242,6 +243,13 @@ impl ExchangeFalsa {
         self
     }
 
+    /// As próximas `n` chamadas de `consultar_ordem_por_client_id` devolvem `LimiteTaxa`
+    /// (60 s).
+    pub fn limitar_consultas(&self, n: u32) -> &Self {
+        self.estado().consultas_limitadas = n;
+        self
+    }
+
     /// As próximas `n` chamadas de `consultar_ordem_por_client_id` respondem `None` mesmo que a
     /// ordem exista (atraso de visibilidade da corretora).
     pub fn ocultar_consultas(&self, n: u32) -> &Self {
@@ -329,6 +337,22 @@ impl ExchangeFalsa {
         e.executar(i, qtd)
     }
 
+    /// Muda o estado que a corretora mostra para a ordem (ex.: expirada ou cancelada fora do
+    /// robô). Só para testes de reconciliação; não cria fill.
+    pub fn forcar_estado(
+        &self,
+        simbolo: &Simbolo,
+        client_order_id: &ClientOrderId,
+        estado: EstadoRemoto,
+    ) -> Result<(), ErroEnvio> {
+        let mut e = self.estado();
+        let i = e
+            .indice_ordem(simbolo, client_order_id)
+            .ok_or_else(|| Estado::rejeitada(COD_DESCONHECIDA, "Unknown order sent."))?;
+        e.ordens[i].estado = estado;
+        Ok(())
+    }
+
     // --- inspeção --------------------------------------------------------------------------
 
     /// Chamadas feitas ao método, com sucesso ou erro.
@@ -392,6 +416,12 @@ impl Exchange for ExchangeFalsa {
     ) -> Result<Option<OrdemRemota>, ErroConsulta> {
         let mut e = self.estado();
         e.contar(Metodo::ConsultarOrdem);
+        if e.consultas_limitadas > 0 {
+            e.consultas_limitadas -= 1;
+            return Err(ErroConsulta::LimiteTaxa {
+                tentar_apos: Duration::from_secs(60),
+            });
+        }
         if e.consultas_falhando > 0 {
             e.consultas_falhando -= 1;
             return Err(ErroConsulta::Indisponivel("timeout na consulta".to_owned()));

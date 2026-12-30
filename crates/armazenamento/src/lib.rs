@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use autotrade_dominio::{
     Ambiente, ClientOrderId, DateTime, Decimal, DecisionId, ErroDominio, EstadoOrdem, Fill,
-    Intencao, LadoOrdem, Mercado, NovaIntencao, TipoOrdem, Transicao, Utc,
+    Intencao, LadoOrdem, Mercado, NovaIntencao, Simbolo, TipoOrdem, Transicao, Utc,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
@@ -128,6 +128,49 @@ pub struct OrdemGravada {
     pub id_ordem_corretora: Option<String>,
     pub qtd_executada: Decimal,
     pub atualizada_em: DateTime<Utc>,
+}
+
+/// Resultado de uma consulta do reconciliador pelo client id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultadoConsulta {
+    /// A corretora mostrou a ordem.
+    Achada,
+    /// A corretora respondeu que não a conhece (não prova ausência sozinha).
+    NaoEncontrada,
+    /// Não foi possível consultar.
+    Falhou,
+}
+
+impl ResultadoConsulta {
+    fn texto(self) -> &'static str {
+        match self {
+            ResultadoConsulta::Achada => "ACHADA",
+            ResultadoConsulta::NaoEncontrada => "NAO_ENCONTRADA",
+            ResultadoConsulta::Falhou => "FALHOU",
+        }
+    }
+
+    fn ler(s: &str) -> Res<Self> {
+        match s {
+            "ACHADA" => Ok(ResultadoConsulta::Achada),
+            "NAO_ENCONTRADA" => Ok(ResultadoConsulta::NaoEncontrada),
+            "FALHOU" => Ok(ResultadoConsulta::Falhou),
+            _ => Err(ErroArmazenamento::Corrompido(format!("consulta: {s:?}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consulta {
+    pub resultado: ResultadoConsulta,
+    pub em: DateTime<Utc>,
+}
+
+/// Comando auditado do operador (R13). Autor e motivo são obrigatórios e ficam gravados.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComandoOperador {
+    pub autor: String,
+    pub motivo: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,7 +388,7 @@ impl Banco {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let t = mudar_estado(&tx, d, para, em)?.1;
+        let t = mudar_estado(&tx, d, para, em, Origem::Sistema)?.1;
         tx.commit()?;
         Ok(t)
     }
@@ -356,7 +399,7 @@ impl Banco {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (id, _) = mudar_estado(&tx, d, EstadoOrdem::EmEnvio, em)?;
+        let (id, _) = mudar_estado(&tx, d, EstadoOrdem::EmEnvio, em, Origem::Sistema)?;
         tx.execute(
             "INSERT INTO tentativas_envio (intencao_id, iniciada_em) VALUES (?1, ?2)",
             params![id, texto::instante(em)],
@@ -755,6 +798,133 @@ impl Banco {
             .sum())
     }
 
+    // --- reconciliação --------------------------------------------------------------------
+
+    pub fn registrar_consulta(
+        &mut self,
+        d: &DecisionId,
+        resultado: ResultadoConsulta,
+        detalhe: &str,
+        em: DateTime<Utc>,
+    ) -> Res<()> {
+        let n = self.conn.execute(
+            "INSERT INTO consultas_reconciliacao (intencao_id, resultado, detalhe, em)
+             SELECT id, ?1, ?2, ?3 FROM intencoes WHERE decision_id = ?4",
+            params![
+                resultado.texto(),
+                detalhe,
+                texto::instante(em),
+                d.como_str()
+            ],
+        )?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(ErroArmazenamento::NaoEncontrada(d.como_str().to_owned()))
+        }
+    }
+
+    /// Consultas da intenção, na ordem em que foram feitas.
+    pub fn consultas(&self, d: &DecisionId) -> Res<Vec<Consulta>> {
+        let mut st = self.conn.prepare(
+            "SELECT c.resultado, c.em FROM consultas_reconciliacao c
+             JOIN intencoes i ON i.id = c.intencao_id
+             WHERE i.decision_id = ?1 ORDER BY c.id",
+        )?;
+        let linhas = st.query_map([d.como_str()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut v = Vec::new();
+        for l in linhas {
+            let (res, em) = l?;
+            v.push(Consulta {
+                resultado: ResultadoConsulta::ler(&res)?,
+                em: texto::ler_instante(&em)?,
+            });
+        }
+        Ok(v)
+    }
+
+    /// `EM_CONCILIACAO → REJEITADA` por comando do operador (R13): grava o comando (autor,
+    /// motivo) e muda o estado na mesma transação. É o único caminho para essa transição.
+    pub fn rejeitar_por_operador(
+        &mut self,
+        d: &DecisionId,
+        comando: &ComandoOperador,
+        em: DateTime<Utc>,
+    ) -> Res<()> {
+        if comando.autor.trim().is_empty() || comando.motivo.trim().is_empty() {
+            return Err(ErroArmazenamento::Invalida(
+                "comando do operador sem autor ou motivo",
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let estado: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, estado FROM intencoes WHERE decision_id = ?1",
+                [d.como_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (id, estado) =
+            estado.ok_or_else(|| ErroArmazenamento::NaoEncontrada(d.como_str().to_owned()))?;
+        if texto::ler_estado(&estado)? != EstadoOrdem::EmConciliacao {
+            return Err(ErroArmazenamento::Invalida(
+                "o operador só rejeita intenção em EM_CONCILIACAO",
+            ));
+        }
+        tx.execute(
+            "INSERT INTO comandos_operador (intencao_id, comando, autor, motivo, em)
+             VALUES (?1, 'REJEITAR_EM_CONCILIACAO', ?2, ?3, ?4)",
+            params![id, comando.autor, comando.motivo, texto::instante(em)],
+        )?;
+        mudar_estado(&tx, d, EstadoOrdem::Rejeitada, em, Origem::Operador)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Comandos do operador gravados para a intenção.
+    pub fn comandos_operador(&self, d: &DecisionId) -> Res<Vec<ComandoOperador>> {
+        let mut st = self.conn.prepare(
+            "SELECT c.autor, c.motivo FROM comandos_operador c
+             JOIN intencoes i ON i.id = c.intencao_id
+             WHERE i.decision_id = ?1 ORDER BY c.id",
+        )?;
+        let linhas = st.query_map([d.como_str()], |r| {
+            Ok(ComandoOperador {
+                autor: r.get(0)?,
+                motivo: r.get(1)?,
+            })
+        })?;
+        Ok(linhas.collect::<Result<_, _>>()?)
+    }
+
+    /// Há intenção em `EM_CONCILIACAO` neste símbolo da conta? Se houver, novas entradas no
+    /// símbolo ficam bloqueadas (R13).
+    pub fn simbolo_bloqueado(
+        &self,
+        venue: &str,
+        ambiente: Ambiente,
+        conta: &str,
+        mercado: Mercado,
+        simbolo: &Simbolo,
+    ) -> Res<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM intencoes WHERE venue = ?1 AND ambiente = ?2
+                 AND conta = ?3 AND mercado = ?4 AND simbolo = ?5 AND estado = 'EM_CONCILIACAO')",
+            params![
+                venue,
+                texto::ambiente(ambiente),
+                conta,
+                texto::mercado(mercado),
+                simbolo.to_string()
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
     // --- cursores --------------------------------------------------------------------------
 
     pub fn cursor(&self, chave: &str) -> Res<Option<String>> {
@@ -855,6 +1025,13 @@ fn ler_ordem(conn: &Connection, intencao_id: i64) -> Res<Option<OrdemGravada>> {
     .transpose()
 }
 
+/// Quem pede a mudança de estado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origem {
+    Sistema,
+    Operador,
+}
+
 /// Lê o estado, valida pelo domínio e grava (com `WHERE estado = antigo`). Devolve o id da
 /// intenção e a transição. Deve rodar dentro de uma transação `IMMEDIATE`.
 fn mudar_estado(
@@ -862,6 +1039,7 @@ fn mudar_estado(
     d: &DecisionId,
     para: EstadoOrdem,
     em: DateTime<Utc>,
+    origem: Origem,
 ) -> Res<(i64, Transicao)> {
     let (id, atual): (i64, String) = conn
         .query_row(
@@ -872,6 +1050,14 @@ fn mudar_estado(
         .optional()?
         .ok_or_else(|| ErroArmazenamento::NaoEncontrada(d.como_str().to_owned()))?;
     let atual = texto::ler_estado(&atual)?;
+    if atual == EstadoOrdem::EmConciliacao
+        && para == EstadoOrdem::Rejeitada
+        && origem != Origem::Operador
+    {
+        return Err(ErroArmazenamento::Invalida(
+            "EM_CONCILIACAO → REJEITADA só por comando do operador (R13)",
+        ));
+    }
     let t = atual.validar(para)?;
     if let Transicao::Mudou { de, para } = t {
         let n = conn.execute(

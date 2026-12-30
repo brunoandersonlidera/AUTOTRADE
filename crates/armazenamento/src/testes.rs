@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use autotrade_dominio::{Ambiente, LadoOrdem, Mercado, NovaIntencao, Simbolo, TipoOrdem};
 use chrono::TimeZone;
+use rusqlite::Connection;
 
 use super::*;
 
@@ -676,4 +677,191 @@ fn duas_conexoes_disputando_o_envio_so_uma_ganha() {
             1
         );
     }
+}
+
+// --- reconciliação (migração 2) --------------------------------------------------------------
+
+fn em_conciliacao(b: &mut Banco, dd: &str, cid: &str) {
+    b.inserir_intencao("binance", &intencao(dd, cid), None)
+        .unwrap();
+    b.iniciar_envio(&did(dd), t(1)).unwrap();
+    b.transicionar(&did(dd), EstadoOrdem::Incerta, t(2))
+        .unwrap();
+    b.transicionar(&did(dd), EstadoOrdem::EmConciliacao, t(3))
+        .unwrap();
+}
+
+fn operador() -> ComandoOperador {
+    ComandoOperador {
+        autor: "dono".into(),
+        motivo: "conferido no site da corretora: ordem não existe".into(),
+    }
+}
+
+#[test]
+fn banco_na_versao_1_sobe_para_a_2_sem_perder_dados() {
+    let p = Pasta::nova();
+    {
+        let mut c = Connection::open(p.banco()).unwrap();
+        assert_eq!(migracoes::migrar_ate(&mut c, 1).unwrap(), 1);
+        c.execute(
+            "INSERT INTO intencoes (decision_id, venue, ambiente, conta, mercado, simbolo, lado,
+                 tipo, disparo, qtd, reduzir_apenas, versao_politica, tipo_id_externo, id_externo,
+                 estado, criada_em, atualizada_em)
+             VALUES ('d1', 'binance', 'demo', 'principal', 'spot', 'BTC/USDT', 'compra',
+                 'mercado', NULL, '0.00012345', 0, 'risco-v1', 'client_order_id', 'c1',
+                 'INCERTA', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+    let mut b = Banco::abrir(&p.banco()).unwrap();
+    assert_eq!(b.versao_esquema().unwrap(), 2);
+    assert_eq!(estado(&b, "d1"), EstadoOrdem::Incerta);
+    b.registrar_consulta(&did("d1"), ResultadoConsulta::NaoEncontrada, "", t(5))
+        .unwrap();
+    assert_eq!(b.consultas(&did("d1")).unwrap().len(), 1);
+}
+
+#[test]
+fn transicionar_generico_nao_rejeita_em_conciliacao() {
+    let mut b = Banco::em_memoria().unwrap();
+    em_conciliacao(&mut b, "d1", "c1");
+    assert!(matches!(
+        b.transicionar(&did("d1"), EstadoOrdem::Rejeitada, t(4)),
+        Err(ErroArmazenamento::Invalida(_))
+    ));
+    assert_eq!(estado(&b, "d1"), EstadoOrdem::EmConciliacao);
+    // As outras saídas da R13 continuam pelo caminho normal.
+    b.transicionar(&did("d1"), EstadoOrdem::Expirada, t(4))
+        .unwrap();
+    // INCERTA → REJEITADA (com prova) continua permitida pelo caminho normal.
+    b.inserir_intencao("binance", &intencao("d2", "c2"), None)
+        .unwrap();
+    b.iniciar_envio(&did("d2"), t(1)).unwrap();
+    b.transicionar(&did("d2"), EstadoOrdem::Incerta, t(2))
+        .unwrap();
+    b.transicionar(&did("d2"), EstadoOrdem::Rejeitada, t(3))
+        .unwrap();
+}
+
+#[test]
+fn operador_rejeita_em_conciliacao_com_registro() {
+    let mut b = Banco::em_memoria().unwrap();
+    em_conciliacao(&mut b, "d1", "c1");
+    for sem in [
+        ComandoOperador {
+            autor: " ".into(),
+            motivo: "x".into(),
+        },
+        ComandoOperador {
+            autor: "dono".into(),
+            motivo: "".into(),
+        },
+    ] {
+        assert!(matches!(
+            b.rejeitar_por_operador(&did("d1"), &sem, t(4)),
+            Err(ErroArmazenamento::Invalida(_))
+        ));
+    }
+    assert!(b.comandos_operador(&did("d1")).unwrap().is_empty());
+    b.rejeitar_por_operador(&did("d1"), &operador(), t(4))
+        .unwrap();
+    assert_eq!(estado(&b, "d1"), EstadoOrdem::Rejeitada);
+    assert_eq!(b.comandos_operador(&did("d1")).unwrap(), vec![operador()]);
+    // Só vale para EM_CONCILIACAO.
+    b.inserir_intencao("binance", &intencao("d2", "c2"), None)
+        .unwrap();
+    assert!(matches!(
+        b.rejeitar_por_operador(&did("d2"), &operador(), t(5)),
+        Err(ErroArmazenamento::Invalida(_))
+    ));
+    assert!(b.comandos_operador(&did("d2")).unwrap().is_empty());
+}
+
+#[test]
+fn gatilho_exige_comando_para_rejeitar_em_conciliacao() {
+    let mut b = Banco::em_memoria().unwrap();
+    em_conciliacao(&mut b, "d1", "c1");
+    let c = b.conexao();
+    assert!(
+        c.execute(
+            "UPDATE intencoes SET estado = 'REJEITADA' WHERE decision_id = 'd1'",
+            []
+        )
+        .is_err()
+    );
+    assert!(c.execute("DELETE FROM consultas_reconciliacao", []).is_ok()); // tabela vazia: nada a apagar
+    b.registrar_consulta(&did("d1"), ResultadoConsulta::Falhou, "timeout", t(4))
+        .unwrap();
+    let c = b.conexao();
+    assert!(
+        c.execute("DELETE FROM consultas_reconciliacao", [])
+            .is_err()
+    );
+    assert!(
+        c.execute(
+            "UPDATE consultas_reconciliacao SET resultado = 'ACHADA'",
+            []
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn consultas_em_ordem_e_simbolo_bloqueado() {
+    let mut b = Banco::em_memoria().unwrap();
+    b.inserir_intencao("binance", &intencao("d1", "c1"), None)
+        .unwrap();
+    for (s, r) in [
+        (10, ResultadoConsulta::Falhou),
+        (20, ResultadoConsulta::NaoEncontrada),
+        (30, ResultadoConsulta::Achada),
+    ] {
+        b.registrar_consulta(&did("d1"), r, "", t(s)).unwrap();
+    }
+    assert_eq!(
+        b.consultas(&did("d1")).unwrap(),
+        vec![
+            Consulta {
+                resultado: ResultadoConsulta::Falhou,
+                em: t(10)
+            },
+            Consulta {
+                resultado: ResultadoConsulta::NaoEncontrada,
+                em: t(20)
+            },
+            Consulta {
+                resultado: ResultadoConsulta::Achada,
+                em: t(30)
+            },
+        ]
+    );
+    assert!(matches!(
+        b.registrar_consulta(&did("nao-existe"), ResultadoConsulta::Falhou, "", t(1)),
+        Err(ErroArmazenamento::NaoEncontrada(_))
+    ));
+
+    let bloq = |b: &Banco, mercado, conta: &str| {
+        b.simbolo_bloqueado("binance", Ambiente::Demo, conta, mercado, &btc())
+            .unwrap()
+    };
+    assert!(!bloq(&b, Mercado::Spot, "principal"));
+    em_conciliacao(&mut b, "d2", "c2");
+    assert!(bloq(&b, Mercado::Spot, "principal"));
+    assert!(!bloq(&b, Mercado::Futuros, "principal"));
+    assert!(!bloq(&b, Mercado::Spot, "outra"));
+    assert!(
+        !b.simbolo_bloqueado(
+            "binance",
+            Ambiente::Producao,
+            "principal",
+            Mercado::Spot,
+            &btc()
+        )
+        .unwrap()
+    );
+    b.transicionar(&did("d2"), EstadoOrdem::Preenchida, t(9))
+        .unwrap();
+    assert!(!bloq(&b, Mercado::Spot, "principal"));
 }
