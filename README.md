@@ -25,7 +25,8 @@ funções; serve só como referência para conferir que o Rust calcula exatament
 | R3: backtest e comando `autotrade backtest` | ✅ pronto |
 | R4: ordens com recuperação (envio único, reconciliação, bloqueio por símbolo) | ✅ pronto (só com corretora falsa) |
 | R5: risco e reserva (orçamento, máximo de posições, perda diária) | ✅ pronto (só com corretora falsa) |
-| R6–R7: Binance Spot, motor ao vivo (Marco A) | ⏳ |
+| R6: ligação com a Binance Spot (dados, ordens assinadas, regras dos pares) | ✅ pronto (testado só com servidor falso) |
+| R7: motor ao vivo, `paper` e `real` na demo (Marco A) | ⏳ |
 | R8: futuros USDⓈ-M · R9: fechamento | ⏳ |
 | W0–W6: Web3 (leitura, corretoras descentralizadas, transferências) | 📝 proposta, depois da R7 |
 
