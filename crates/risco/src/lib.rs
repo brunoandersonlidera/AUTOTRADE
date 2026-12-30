@@ -1,8 +1,16 @@
 //! Tamanho de posição, stop, limites e reserva. Sem I/O, tudo em [`Decimal`].
 //!
-//! R3.D1 trouxe só as duas funções puras que o backtest usa ([`tamanho_posicao`] e
-//! [`precos_saida`], iguais a `referencia/python/robo/risco.py`). Limites de posições, perda
-//! diária e reserva transacional chegam na R5.
+//! - [`tamanho_posicao`] e [`precos_saida`]: iguais a `referencia/python/robo/risco.py` (R3.D1;
+//!   o backtest usa as duas).
+//! - [`limites`]: política por `venue`, máximo de posições, perda diária, orçamento e a decisão
+//!   [`avaliar`] (R5.D1). A reserva atômica no banco é da R5.D2.
+
+pub mod limites;
+
+pub use limites::{
+    Aprovacao, DiaRisco, Efeito, ErroPolitica, LimitesVenue, PedidoRisco, PoliticaRisco, Recusa,
+    SituacaoVenue, avaliar,
+};
 
 use autotrade_dominio::config::ConfigRisco;
 use autotrade_dominio::{Decimal, Lado};

@@ -12,3 +12,8 @@ workspace = true
 
 [dependencies]
 autotrade-dominio.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

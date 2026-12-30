@@ -177,6 +177,9 @@ name = "autotrade-risco"
 version = "0.1.0"
 dependencies = [
  "autotrade-dominio",
+ "chrono",
+ "proptest",
+ "thiserror",
 ]
 
 [[package]]
