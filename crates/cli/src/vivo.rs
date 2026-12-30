@@ -26,8 +26,9 @@ use autotrade_dominio::{Ambiente, Credenciais, DecisionId, EstadoOrdem, Mercado,
 use autotrade_estrategia::EmaCross;
 use autotrade_exchange::Exchange;
 use autotrade_motor::{
-    ConfigRobo, CorretoraPaper, Evento, ParametrosPaper, ParametrosReconciliacao, RelatorioCiclo,
-    Robo, VENUE_PAPER, saldos_do_razao,
+    ConfigRobo, CorretoraPaper, DestinoImportacao, Evento, ParametrosPaper,
+    ParametrosReconciliacao, RelatorioCiclo, RelatorioImportacao, Robo, VENUE_PAPER,
+    importar_estado_python, saldos_do_razao,
 };
 use autotrade_risco::{LimitesVenue, PoliticaRisco};
 
@@ -197,6 +198,44 @@ pub fn aviso_orcamento(cfg: &Config) -> Option<String> {
     })
 }
 
+/// Importa `<pasta>/<modo>_spot.json` do robô Python, se existir (R7.D4). Devolve as linhas
+/// para mostrar. Futuros do Python ficam para a R8 (só aviso; o arquivo não é lido).
+pub fn importar_python(
+    banco: &mut Banco,
+    pasta: &Path,
+    modo: &str,
+    destino: &DestinoImportacao,
+) -> Result<Vec<String>> {
+    let mut linhas = Vec::new();
+    let futuros = pasta.join(format!("{modo}_futuros.json"));
+    if futuros.exists() {
+        linhas.push(format!(
+            "AVISO: {} não foi importado: futuros ao vivo chegam na R8",
+            futuros.display()
+        ));
+    }
+    let arquivo = pasta.join(format!("{modo}_spot.json"));
+    match importar_estado_python(banco, &arquivo, destino, Utc::now())? {
+        RelatorioImportacao::SemArquivo => {}
+        RelatorioImportacao::Importada { posicoes } => {
+            let nomes: Vec<String> = posicoes.iter().map(ToString::to_string).collect();
+            linhas.push(format!(
+                "Importadas do Python ({}): {} posições{}{}",
+                arquivo.display(),
+                nomes.len(),
+                if nomes.is_empty() { "" } else { ": " },
+                nomes.join(", ")
+            ));
+        }
+        RelatorioImportacao::JaImportada { em } => linhas.push(format!(
+            "{} já importado em {}; não é lido de novo",
+            arquivo.display(),
+            em.to_rfc3339()
+        )),
+    }
+    Ok(linhas)
+}
+
 /// A corretora simulada do `paper`, com o saldo do razão já gravado neste banco.
 pub fn corretora_paper<D: Exchange>(
     cfg: &Config,
@@ -309,6 +348,8 @@ pub struct OpcoesVivo {
     pub banco: Option<PathBuf>,
     pub conta: String,
     pub ciclos: Option<u64>,
+    /// Pasta com o `estado/*.json` do robô Python.
+    pub estado_python: PathBuf,
 }
 
 pub fn paper(cfg: &Config, o: &OpcoesVivo) -> Result<()> {
@@ -319,6 +360,16 @@ pub fn paper(cfg: &Config, o: &OpcoesVivo) -> Result<()> {
     // Mercado e parâmetros conferidos antes do banco e da rede.
     config_robo(cfg, VENUE_PAPER, Ambiente::Demo, &o.conta, Vec::new())?;
     let mut b = abrir_travado(&caminho)?;
+    let destino = DestinoImportacao {
+        venue: VENUE_PAPER.to_owned(),
+        ambiente: Ambiente::Demo,
+        conta: o.conta.clone(),
+        moeda_cotacao: cfg.moeda_cotacao.clone(),
+        capital_inicial_paper: Some(cfg.paper.capital_inicial),
+    };
+    for l in importar_python(&mut b.banco, &o.estado_python, "paper", &destino)? {
+        println!("{l}");
+    }
     // Só dados públicos de produção; nenhuma chave é lida.
     let dados = ClienteBinance::para_ambiente(&cfg.binance, Ambiente::Producao)?;
     let pares = dados.selecionar_pares(
@@ -371,6 +422,20 @@ pub fn real(cfg: &Config, confirmo_dinheiro_real: bool, o: &OpcoesVivo) -> Resul
         .clone()
         .unwrap_or_else(|| banco_real_padrao(ambiente));
     let mut b = abrir_travado(&caminho)?;
+    let destino = DestinoImportacao {
+        venue: autotrade_binance::VENUE.to_owned(),
+        ambiente,
+        conta: o.conta.clone(),
+        moeda_cotacao: cfg.moeda_cotacao.clone(),
+        capital_inicial_paper: None,
+    };
+    let modo = match ambiente {
+        Ambiente::Demo => "demo",
+        Ambiente::Producao => "real",
+    };
+    for l in importar_python(&mut b.banco, &o.estado_python, modo, &destino)? {
+        eprintln!("{l}");
+    }
     let cliente = ClienteBinance::para_ambiente(&cfg.binance, ambiente)?
         .com_credenciais(cred, o.conta.clone());
     let pares = cliente.selecionar_pares(

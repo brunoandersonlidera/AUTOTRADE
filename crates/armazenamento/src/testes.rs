@@ -1497,7 +1497,7 @@ fn banco_na_versao_3_sobe_e_marca_as_entradas_pelas_reservas() {
         .unwrap();
     }
     let mut b = Banco::abrir(&p.banco()).unwrap();
-    assert_eq!(b.versao_esquema().unwrap(), 5);
+    assert_eq!(b.versao_esquema().unwrap(), 6);
     assert_eq!(reservado(&b).reservado, d("20"));
     b.registrar_fill(&venda("cs", "s1", "2")).unwrap();
     assert_eq!(res(&b, "a").devolvido, d("20"));
@@ -1778,6 +1778,14 @@ fn entrada_protegida_grava_stop_e_alvo_na_mesma_transacao() {
     assert_eq!(b.protecao(&did("d4")).unwrap(), None);
 }
 
+/// Saída do robô (venda, `entrada = 0`) gravada, para os fills dela contarem na posição.
+fn saida_gravada(b: &mut Banco, dd: &str, cid: &str) {
+    let mut n = nova(dd, cid);
+    n.lado = LadoOrdem::Venda;
+    b.inserir_intencao("binance", &Intencao::nova(n).unwrap(), None)
+        .unwrap();
+}
+
 #[test]
 fn posicao_vem_dos_fills_com_a_protecao_da_entrada() {
     let mut b = Banco::em_memoria().unwrap();
@@ -1820,7 +1828,8 @@ fn posicao_vem_dos_fills_com_a_protecao_da_entrada() {
     assert_eq!(p[0].decision_id_entrada, did("d1"));
     assert_eq!(p[0].protecao, Some(protecao("9", Some("12"))));
 
-    // a venda de tudo fecha a posição
+    // a venda de tudo, pela saída do robô, fecha a posição
+    saida_gravada(&mut b, "d9", "c9");
     let venda = Fill {
         client_order_id: ClientOrderId::novo("c9").unwrap(),
         ..fill("n6", LadoOrdem::Venda, "1.9985", "11")
@@ -1835,6 +1844,7 @@ fn posicao_usa_a_entrada_mais_recente_com_fill() {
     entrada_protegida(&mut b, "d1", "c1", &protecao("9", None));
     aberta(&mut b, "d1");
     b.registrar_fill(&fill_de("c1", "n1", "2")).unwrap();
+    saida_gravada(&mut b, "d8", "c8");
     b.registrar_fill(&Fill {
         client_order_id: ClientOrderId::novo("c8").unwrap(),
         ..fill("n2", LadoOrdem::Venda, "2", "11")
@@ -1908,4 +1918,266 @@ fn chave_do_fill_e_conta_simbolo_e_id_do_negocio() {
             .unwrap(),
         d("-20")
     );
+}
+
+// --- importação do Python e negócios manuais (R7.D4) ------------------------------------------
+
+#[test]
+fn negocio_manual_nao_entra_na_posicao() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_protegida(&mut b, "d1", "c1", &protecao("9", None));
+    aberta(&mut b, "d1");
+    b.registrar_fill(&fill_de("c1", "n1", "1")).unwrap();
+    // histórico manual da conta, trazido pela primeira leitura dos negócios do símbolo
+    b.registrar_fill(&fill_de("web_manual1", "n2", "5"))
+        .unwrap();
+    b.registrar_fill(&venda("web_manual2", "n3", "0.3"))
+        .unwrap();
+    let p = posicoes(&b);
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].qtd, d("1"), "só o que o robô comprou");
+    // manual sozinho, sem entrada do robô, também não vira posição
+    let mut b = Banco::em_memoria().unwrap();
+    b.registrar_fill(&fill_de("web_manual1", "n2", "5"))
+        .unwrap();
+    assert!(posicoes(&b).is_empty());
+}
+
+fn sha(c: char) -> String {
+    std::iter::repeat_n(c, 64).collect()
+}
+
+fn importacao(posicoes: Vec<PosicaoImportada>) -> Importacao {
+    Importacao {
+        venue: "binance".into(),
+        ambiente: Ambiente::Demo,
+        conta: "principal".into(),
+        arquivo: "demo_spot.json".into(),
+        sha256: sha('a'),
+        posicoes,
+        caixa: None,
+        base_do_dia: None,
+        em: t(100),
+    }
+}
+
+fn importada(
+    base: &str,
+    qtd: &str,
+    entrada: &str,
+    stop: &str,
+    alvo: Option<&str>,
+) -> PosicaoImportada {
+    PosicaoImportada {
+        simbolo: Simbolo::novo(base, "USDT").unwrap(),
+        qtd: d(qtd),
+        entrada: d(entrada),
+        protecao: protecao(stop, alvo),
+        aberta_em: t(10),
+    }
+}
+
+#[test]
+fn importacao_vira_posicao_protegida_que_ocupa_orcamento() {
+    let mut b = Banco::em_memoria().unwrap();
+    let mut imp = importacao(vec![
+        importada("BTC", "0.5", "100", "90", Some("120")),
+        importada("ETH", "2", "30", "27", None),
+    ]);
+    imp.base_do_dia = Some((t(100).date_naive(), d("1000")));
+    assert_eq!(
+        b.importar_posicoes(&imp).unwrap(),
+        ResultadoImportacao::Importada { posicoes: 2 }
+    );
+    let p = posicoes(&b);
+    assert_eq!(p.len(), 2);
+    let pb = p.iter().find(|x| x.simbolo == btc()).unwrap();
+    assert_eq!(
+        (pb.qtd, pb.entrada, pb.aberta_em),
+        (d("0.5"), d("100"), t(10))
+    );
+    assert_eq!(pb.protecao, Some(protecao("90", Some("120"))));
+    let eth = p.iter().find(|x| x.simbolo.base() == "ETH").unwrap();
+    assert_eq!(eth.protecao, Some(protecao("27", None)));
+    // a intenção importada é uma entrada terminada, nunca enviada
+    let i = b.intencao(&pb.decision_id_entrada).unwrap().unwrap();
+    assert_eq!(i.intencao.estado(), EstadoOrdem::Preenchida);
+    assert!(i.intencao.client_order_id().como_str().starts_with("imp-"));
+    assert_eq!(b.total_tentativas_envio().unwrap(), 0);
+    // 0.5 × 100 + 2 × 30 comprometidos no orçamento de USDT
+    assert_eq!(reservado(&b).reservado, d("110"));
+    assert_eq!(reservado(&b).reservas_ativas, 0);
+    // na corretora o saldo é o da conta: nada no razão
+    assert!(b.lancamentos().unwrap().is_empty());
+    // base do dia do Python vale para hoje
+    let base = b
+        .base_do_dia("binance", Ambiente::Demo, "principal", t(200), d("1"))
+        .unwrap();
+    assert_eq!(base.capital_inicio, d("1000"));
+
+    // a venda do robô fecha a posição e devolve o orçamento
+    saida_gravada(&mut b, "s1", "cs1");
+    b.registrar_fill(&Fill {
+        simbolo: btc(),
+        ..venda("cs1", "v1", "0.5")
+    })
+    .unwrap();
+    assert_eq!(posicoes(&b).len(), 1);
+    assert_eq!(reservado(&b).reservado, d("60"));
+}
+
+#[test]
+fn importacao_e_uma_vez_e_tudo_ou_nada() {
+    let mut b = Banco::em_memoria().unwrap();
+    let imp = importacao(vec![importada("BTC", "0.5", "100", "90", None)]);
+    b.importar_posicoes(&imp).unwrap();
+    // o mesmo arquivo de novo: nada muda
+    assert!(matches!(
+        b.importar_posicoes(&imp).unwrap(),
+        ResultadoImportacao::JaImportada { em } if em == t(100)
+    ));
+    // mesmo nome, outro conteúdo: nada muda, e o chamador fica sabendo
+    let mudou = Importacao {
+        sha256: sha('b'),
+        posicoes: vec![importada("BTC", "0.7", "100", "90", None)],
+        ..imp.clone()
+    };
+    assert!(matches!(
+        b.importar_posicoes(&mudou).unwrap(),
+        ResultadoImportacao::ArquivoMudou { .. }
+    ));
+    assert_eq!(posicoes(&b)[0].qtd, d("0.5"));
+    // outra conta é outra importação
+    let outra = Importacao {
+        conta: "outra".into(),
+        ..imp.clone()
+    };
+    assert_eq!(
+        b.importar_posicoes(&outra).unwrap(),
+        ResultadoImportacao::Importada { posicoes: 1 }
+    );
+
+    // o robô já operou um dos símbolos: recusa tudo, sem gravar nada
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_protegida(&mut b, "d1", "c1", &protecao("9", None));
+    let conflito = importacao(vec![
+        importada("ETH", "2", "30", "27", None),
+        importada("BTC", "0.5", "100", "90", None),
+    ]);
+    let e = b.importar_posicoes(&conflito).unwrap_err();
+    assert!(
+        matches!(&e, ErroArmazenamento::ImportacaoRecusada(m) if m.contains("BTC")),
+        "{e}"
+    );
+    let n: i64 = b
+        .conexao()
+        .query_row("SELECT count(*) FROM importacoes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(b.total_fills().unwrap(), 0);
+
+    // dados inválidos: recusa antes de gravar
+    let mut b = Banco::em_memoria().unwrap();
+    for ruim in [
+        importacao(vec![importada("BTC", "0", "100", "90", None)]),
+        importacao(vec![importada("BTC", "1", "0", "90", None)]),
+        importacao(vec![importada("BTC", "1", "100", "0", None)]),
+        importacao(vec![importada("BTC", "1", "100", "90", Some("0"))]),
+        importacao(vec![
+            importada("BTC", "1", "100", "90", None),
+            importada("BTC", "2", "100", "90", None),
+        ]),
+        Importacao {
+            sha256: "xyz".into(),
+            ..importacao(vec![])
+        },
+        Importacao {
+            arquivo: " ".into(),
+            ..importacao(vec![])
+        },
+        Importacao {
+            base_do_dia: Some((t(0).date_naive(), d("-1"))),
+            ..importacao(vec![])
+        },
+    ] {
+        assert!(matches!(
+            b.importar_posicoes(&ruim),
+            Err(ErroArmazenamento::ImportacaoRecusada(_))
+        ));
+    }
+    assert!(posicoes(&b).is_empty());
+    assert_eq!(b.total_fills().unwrap(), 0);
+}
+
+#[test]
+fn importacao_do_paper_lanca_posicao_e_caixa_no_razao() {
+    let mut b = Banco::em_memoria().unwrap();
+    let imp = Importacao {
+        venue: "paper".into(),
+        caixa: Some(CaixaImportado {
+            ativo: "USDT".into(),
+            ajuste: d("-12.5"),
+        }),
+        ..importacao(vec![importada("BTC", "0.5", "100", "90", None)])
+    };
+    b.importar_posicoes(&imp).unwrap();
+    let mut l: Vec<(String, String, Decimal)> = b
+        .lancamentos()
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.ativo, l.motivo, l.valor))
+        .collect();
+    l.sort();
+    assert_eq!(
+        l,
+        vec![
+            ("BTC".into(), "ajuste".into(), d("0.5")),
+            ("USDT".into(), "ajuste".into(), d("-50.0")),
+            ("USDT".into(), "ajuste".into(), d("-12.5")),
+        ]
+    );
+    // caixa sem ajuste não grava lançamento de caixa
+    let mut b = Banco::em_memoria().unwrap();
+    let imp = Importacao {
+        caixa: Some(CaixaImportado {
+            ativo: "USDT".into(),
+            ajuste: d("0"),
+        }),
+        ..importacao(vec![])
+    };
+    b.importar_posicoes(&imp).unwrap();
+    assert!(b.lancamentos().unwrap().is_empty());
+}
+
+#[test]
+fn base_do_dia_ja_gravada_nao_e_trocada_pela_importacao() {
+    let mut b = Banco::em_memoria().unwrap();
+    b.base_do_dia("binance", Ambiente::Demo, "principal", t(50), d("800"))
+        .unwrap();
+    let imp = Importacao {
+        base_do_dia: Some((t(50).date_naive(), d("1000"))),
+        ..importacao(vec![])
+    };
+    b.importar_posicoes(&imp).unwrap();
+    let base = b
+        .base_do_dia("binance", Ambiente::Demo, "principal", t(60), d("1"))
+        .unwrap();
+    assert_eq!(base.capital_inicio, d("800"));
+}
+
+#[test]
+fn importacao_e_imutavel() {
+    let mut b = Banco::em_memoria().unwrap();
+    b.importar_posicoes(&importacao(vec![importada(
+        "BTC", "0.5", "100", "90", None,
+    )]))
+    .unwrap();
+    for sql in [
+        "UPDATE importacoes SET sha256 = 'x'",
+        "DELETE FROM importacoes",
+        "UPDATE intencoes_importadas SET importacao_id = 9",
+        "DELETE FROM intencoes_importadas",
+    ] {
+        assert!(b.conexao().execute(sql, []).is_err(), "{sql}");
+    }
 }

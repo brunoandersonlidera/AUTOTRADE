@@ -17,12 +17,13 @@ autotrade-armazenamento.workspace = true
 autotrade-estrategia.workspace = true
 autotrade-risco.workspace = true
 chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 # Só nos testes: o motor contra o adaptador real (sem rede: wiremock local).
 autotrade-binance.workspace = true
-serde_json.workspace = true
 tokio.workspace = true
 wiremock.workspace = true

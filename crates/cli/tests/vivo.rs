@@ -346,3 +346,100 @@ fn operador_lista_e_rejeita_em_conciliacao() {
     assert_eq!(saida.lines().count(), 1, "{saida}");
     assert!(saida.starts_with("d2 |"));
 }
+
+const PAPER_SPOT: &str = r#"{
+  "posicoes": {
+    "BTC/USDT": {
+      "simbolo": "BTC/USDT",
+      "lado": 1,
+      "qtd": 0.5,
+      "entrada": 100.0,
+      "stop": 90.0,
+      "alvo": null,
+      "aberta_em": "2026-12-29T08:00:00+00:00"
+    }
+  },
+  "dia": "2026-12-29",
+  "capital_inicio_dia": 1000.0,
+  "ultimo_candle": {},
+  "caixa": 1003.5
+}"#;
+
+#[test]
+fn paper_importa_o_estado_do_python_uma_vez() {
+    let p = pasta("importa");
+    let cfg = config(&p.0, "pares = [\"BTC/USDT\"]");
+    let estado = p.0.join("estado");
+    std::fs::create_dir_all(&estado).unwrap();
+    std::fs::write(estado.join("paper_spot.json"), PAPER_SPOT).unwrap();
+    std::fs::write(estado.join("paper_futuros.json"), "{}").unwrap();
+    let args = ["--config", cfg.as_str(), "paper", "--ciclos", "1"];
+
+    let o = autotrade(&p.0, &args, false, "");
+    let (saida, erro) = texto(&o);
+    assert!(o.status.success(), "{saida}\n{erro}");
+    assert!(
+        saida.contains("Importadas do Python") && saida.contains("1 posições"),
+        "{saida}"
+    );
+    assert!(
+        saida.contains("paper_futuros.json não foi importado"),
+        "{saida}"
+    );
+    let b = Banco::abrir(&estado.join("paper.db")).unwrap();
+    let pos = b
+        .posicoes_abertas("paper", Ambiente::Demo, "paper", Mercado::Spot)
+        .unwrap();
+    assert_eq!(pos.len(), 1);
+    assert_eq!(pos[0].qtd, d("0.5"));
+    // o caixa do Python vira saldo: 1003.5 − 0.5 × 100
+    let s =
+        autotrade_motor::saldos_do_razao(&b, Ambiente::Demo, "paper", "USDT", d("1000")).unwrap();
+    assert_eq!(s.get("USDT"), Some(&d("953.5")));
+    assert_eq!(s.get("BTC"), Some(&d("0.5")));
+    drop(b);
+
+    // reinício: não importa de novo
+    let o = autotrade(&p.0, &args, false, "");
+    let (saida, _) = texto(&o);
+    assert!(o.status.success());
+    assert!(saida.contains("já importado"), "{saida}");
+
+    // o Python rodou de novo: o robô não sobe, e o arquivo continua como está
+    let mudado = PAPER_SPOT.replace("0.5", "0.6");
+    std::fs::write(estado.join("paper_spot.json"), &mudado).unwrap();
+    let o = autotrade(&p.0, &args, false, "");
+    assert!(!o.status.success());
+    assert!(texto(&o).1.contains("mudou"), "{}", texto(&o).1);
+    assert_eq!(
+        std::fs::read_to_string(estado.join("paper_spot.json")).unwrap(),
+        mudado
+    );
+}
+
+#[test]
+fn real_demo_le_o_demo_spot_antes_da_rede() {
+    let p = pasta("importa-demo");
+    let cfg = config(&p.0, "");
+    let estado = p.0.join("python");
+    std::fs::create_dir_all(&estado).unwrap();
+    // arquivo inválido: a importação falha antes de qualquer chamada de rede
+    std::fs::write(
+        estado.join("demo_spot.json"),
+        PAPER_SPOT.replace(r#""lado": 1"#, r#""lado": -1"#),
+    )
+    .unwrap();
+    let pasta_txt = estado.display().to_string();
+    let o = autotrade(
+        &p.0,
+        &["--config", &cfg, "real", "--estado-python", &pasta_txt],
+        true,
+        "",
+    );
+    let (_, erro) = texto(&o);
+    assert!(!o.status.success());
+    assert!(
+        erro.contains("demo_spot.json") && erro.contains("lado -1"),
+        "{erro}"
+    );
+}

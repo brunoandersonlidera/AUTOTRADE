@@ -49,6 +49,9 @@ pub enum ErroArmazenamento {
     /// Entrada recusada: o símbolo tem intenção com resultado desconhecido (R16).
     #[error("símbolo bloqueado para entradas: {0}")]
     SimboloBloqueado(String),
+    /// Importação do Python recusada (nada foi gravado).
+    #[error("importação recusada: {0}")]
+    ImportacaoRecusada(String),
 }
 
 type Res<T> = Result<T, ErroArmazenamento>;
@@ -127,11 +130,66 @@ pub struct Protecao {
     pub alvo: Option<Decimal>,
 }
 
+/// Uma posição do robô Python (`estado/<modo>_spot.json`) a importar (R7.D4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PosicaoImportada {
+    pub simbolo: Simbolo,
+    pub qtd: Decimal,
+    pub entrada: Decimal,
+    pub protecao: Protecao,
+    pub aberta_em: DateTime<Utc>,
+}
+
+/// Saldo do paper Python, que vira lançamentos no razão (só no paper: na corretora, o saldo é o
+/// da conta).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaixaImportado {
+    /// Moeda de cotação.
+    pub ativo: String,
+    /// `caixa` do Python − `capital_inicial` da configuração: o razão do paper começa no
+    /// capital inicial.
+    pub ajuste: Decimal,
+}
+
+/// O que importar de um arquivo do Python, de uma vez (spot).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Importacao {
+    pub venue: String,
+    pub ambiente: Ambiente,
+    pub conta: String,
+    /// Nome do arquivo (ex.: `demo_spot.json`). Uma importação por arquivo e conta.
+    pub arquivo: String,
+    /// SHA-256 do conteúdo, em hexadecimal minúsculo.
+    pub sha256: String,
+    pub posicoes: Vec<PosicaoImportada>,
+    pub caixa: Option<CaixaImportado>,
+    /// Base da perda diária gravada pelo Python, para o dia dado.
+    pub base_do_dia: Option<(NaiveDate, Decimal)>,
+    pub em: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultadoImportacao {
+    Importada {
+        posicoes: usize,
+    },
+    /// O mesmo arquivo (mesmo SHA-256) já foi importado: nada muda.
+    JaImportada {
+        em: DateTime<Utc>,
+    },
+    /// Um arquivo com o mesmo nome e outro conteúdo já foi importado: nada muda; o operador
+    /// precisa conferir (o robô Python rodou de novo?).
+    ArquivoMudou {
+        em: DateTime<Utc>,
+    },
+}
+
 /// Posição aberta pelo robô num símbolo, lida dos fills gravados (spot: só comprada).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PosicaoAberta {
     pub simbolo: Simbolo,
-    /// Compras − vendas − comissão paga no ativo base, em todos os fills do símbolo.
+    /// Compras − vendas − comissão paga no ativo base, nos fills das ordens do robô no símbolo
+    /// (fill de ordem manual não conta, R7.D4).
     pub qtd: Decimal,
     /// Entrada mais recente com fill no símbolo.
     pub decision_id_entrada: DecisionId,
@@ -773,7 +831,10 @@ impl Banco {
 
     /// Posições do robô na venue, ambiente, conta e mercado, a partir dos fills gravados.
     ///
-    /// Por símbolo: `qtd` = compras − vendas − comissão paga no ativo base. Só entra quem tem
+    /// Por símbolo: `qtd` = compras − vendas − comissão paga no ativo base, só nos fills de
+    /// ordens do robô (client id de uma intenção gravada). Negócio manual não entra: o robô só
+    /// administra o que ele abriu, como o Python, e a primeira leitura dos negócios de um
+    /// símbolo traz o histórico manual da conta (R7.D4). Só entra quem tem
     /// `qtd > 0` e ao menos uma entrada com fill; a entrada que vale (preço médio, abertura,
     /// stop e alvo) é a mais recente com fill. Spot: a posição é sempre comprada; futuros
     /// chegam na R8.
@@ -787,23 +848,33 @@ impl Banco {
         let amb = texto::ambiente(ambiente);
         let merc = texto::mercado(mercado);
         let mut st = self.conn.prepare(
-            "SELECT simbolo, lado, qtd, preco, comissao, ativo_comissao, id_externo, em
-             FROM fills WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND mercado = ?4
-             ORDER BY id",
+            "SELECT f.simbolo, f.lado, f.qtd, f.preco, f.comissao, f.ativo_comissao,
+                 f.id_externo, f.em
+             FROM fills f
+             WHERE f.venue = ?1 AND f.ambiente = ?2 AND f.conta = ?3 AND f.mercado = ?4
+               AND EXISTS (SELECT 1 FROM intencoes i
+                           WHERE i.venue = f.venue AND i.ambiente = f.ambiente
+                             AND i.conta = f.conta AND i.mercado = f.mercado
+                             AND i.simbolo = f.simbolo AND i.tipo_id_externo = ?5
+                             AND i.id_externo = f.id_externo)
+             ORDER BY f.id",
         )?;
         let linhas = st
-            .query_map(params![venue, amb, conta, merc], |r| {
-                Ok([
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                ])
-            })?
+            .query_map(
+                params![venue, amb, conta, merc, TIPO_CLIENT_ORDER_ID],
+                |r| {
+                    Ok([
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                    ])
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         // símbolo → (qtd líquida, fills por client id: Σqtd, Σqtd×preço, primeiro instante)
         type PorOrdem = std::collections::HashMap<String, (Decimal, Decimal, DateTime<Utc>)>;
@@ -1382,6 +1453,241 @@ impl Banco {
             params![chave, valor, texto::instante(em)],
         )?;
         Ok(())
+    }
+
+    // --- importação do robô Python (R7.D4) ---------------------------------------------------
+
+    /// Importa as posições de um arquivo do Python numa transação só: tudo ou nada.
+    ///
+    /// Cada posição vira uma entrada do robô já `PREENCHIDA` (client id `imp-<n>-<i>`, nunca
+    /// enviado), com stop e alvo, um fill de importação na quantidade e no preço de entrada e uma
+    /// reserva `CONVERTIDA` de `qtd × entrada` na cotação: a posição ocupa orçamento até a venda,
+    /// como as do robô. Com `caixa` (paper), lança no razão a posição e o ajuste do caixa.
+    ///
+    /// Recusa (sem gravar nada) se o robô já tem intenção em algum símbolo do arquivo nesta
+    /// conta, ou se os dados são inválidos. O mesmo arquivo de novo não muda nada.
+    pub fn importar_posicoes(&mut self, imp: &Importacao) -> Res<ResultadoImportacao> {
+        let recusa = |m: String| ErroArmazenamento::ImportacaoRecusada(m);
+        if [&imp.venue, &imp.conta, &imp.arquivo]
+            .iter()
+            .any(|s| s.trim().is_empty())
+        {
+            return Err(recusa("venue, conta ou arquivo vazios".into()));
+        }
+        if imp.sha256.len() != 64
+            || !imp
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(recusa("sha256 inválido".into()));
+        }
+        let mut vistos = std::collections::BTreeSet::new();
+        for p in &imp.posicoes {
+            let s = p.simbolo.to_string();
+            if p.qtd <= Decimal::ZERO
+                || p.entrada <= Decimal::ZERO
+                || p.protecao.stop <= Decimal::ZERO
+                || p.protecao.alvo.is_some_and(|a| a <= Decimal::ZERO)
+            {
+                return Err(recusa(format!(
+                    "{s}: quantidade, entrada, stop e alvo devem ser maiores que zero"
+                )));
+            }
+            if !vistos.insert(s.clone()) {
+                return Err(recusa(format!("{s} aparece duas vezes")));
+            }
+        }
+        if let Some((_, cap)) = imp.base_do_dia
+            && cap < Decimal::ZERO
+        {
+            return Err(recusa("base do dia negativa".into()));
+        }
+        let amb = texto::ambiente(imp.ambiente);
+        let merc = texto::mercado(Mercado::Spot);
+        let agora = texto::instante(imp.em);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let anterior: Option<(String, String)> = tx
+            .query_row(
+                "SELECT sha256, em FROM importacoes
+                 WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND mercado = ?4
+                   AND arquivo = ?5",
+                params![imp.venue, amb, imp.conta, merc, imp.arquivo],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((sha, em)) = anterior {
+            let em = texto::ler_instante(&em)?;
+            return Ok(if sha == imp.sha256 {
+                ResultadoImportacao::JaImportada { em }
+            } else {
+                ResultadoImportacao::ArquivoMudou { em }
+            });
+        }
+        for p in &imp.posicoes {
+            let ja: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM intencoes WHERE venue = ?1 AND ambiente = ?2
+                     AND conta = ?3 AND mercado = ?4 AND simbolo = ?5)",
+                params![imp.venue, amb, imp.conta, merc, p.simbolo.to_string()],
+                |r| r.get(0),
+            )?;
+            if ja {
+                return Err(recusa(format!(
+                    "o robô já tem intenções em {} nesta conta; nada foi importado",
+                    p.simbolo
+                )));
+            }
+        }
+        tx.execute(
+            "INSERT INTO importacoes (venue, ambiente, conta, mercado, arquivo, sha256, posicoes,
+                 em) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                imp.venue,
+                amb,
+                imp.conta,
+                merc,
+                imp.arquivo,
+                imp.sha256,
+                i64::try_from(imp.posicoes.len()).map_err(|_| recusa("posições demais".into()))?,
+                agora
+            ],
+        )?;
+        let imp_id = tx.last_insert_rowid();
+        for (n, p) in imp.posicoes.iter().enumerate() {
+            let simbolo = p.simbolo.to_string();
+            let did = DecisionId::novo(format!("importacao/{imp_id}/{simbolo}"))?;
+            let cid = ClientOrderId::novo(format!("imp-{imp_id}-{n}"))?;
+            let aberta = texto::instante(p.aberta_em);
+            let valor = p
+                .qtd
+                .checked_mul(p.entrada)
+                .ok_or_else(|| recusa(format!("{simbolo}: qtd × entrada fora do alcance")))?;
+            tx.execute(
+                "INSERT INTO intencoes (decision_id, venue, ambiente, conta, mercado, simbolo,
+                     lado, tipo, disparo, qtd, reduzir_apenas, versao_politica, tipo_id_externo,
+                     id_externo, estado, criada_em, atualizada_em, entrada)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'compra', 'mercado', NULL, ?7, 0,
+                     'importacao-python', ?8, ?9, 'PREENCHIDA', ?10, ?11, 1)",
+                params![
+                    did.como_str(),
+                    imp.venue,
+                    amb,
+                    imp.conta,
+                    merc,
+                    simbolo,
+                    p.qtd.to_string(),
+                    TIPO_CLIENT_ORDER_ID,
+                    cid.como_str(),
+                    aberta,
+                    agora
+                ],
+            )?;
+            let intencao_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO intencoes_importadas (intencao_id, importacao_id) VALUES (?1, ?2)",
+                params![intencao_id, imp_id],
+            )?;
+            tx.execute(
+                "INSERT INTO protecoes (intencao_id, stop, alvo) VALUES (?1, ?2, ?3)",
+                params![
+                    intencao_id,
+                    p.protecao.stop.to_string(),
+                    p.protecao.alvo.map(|a| a.to_string())
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO reservas (intencao_id, venue, ambiente, conta, ativo, valor,
+                     convertido, estado, criada_em, atualizada_em)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 'CONVERTIDA', ?7, ?7)",
+                params![
+                    intencao_id,
+                    imp.venue,
+                    amb,
+                    imp.conta,
+                    p.simbolo.cotacao(),
+                    valor.to_string(),
+                    agora
+                ],
+            )?;
+            let negocio = format!("importacao-{imp_id}-{n}");
+            tx.execute(
+                "INSERT INTO fills (venue, ambiente, conta, mercado, simbolo, id_negocio,
+                     id_ordem, id_externo, lado, qtd, preco, comissao, ativo_comissao, em,
+                     registrado_em)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, 'compra', ?8, ?9, '0', ?10, ?11, ?12)",
+                params![
+                    imp.venue,
+                    amb,
+                    imp.conta,
+                    merc,
+                    simbolo,
+                    negocio,
+                    cid.como_str(),
+                    p.qtd.to_string(),
+                    p.entrada.to_string(),
+                    p.simbolo.cotacao(),
+                    aberta,
+                    agora
+                ],
+            )?;
+            if imp.caixa.is_some() {
+                let origem = format!("importacao/{imp_id}/{simbolo}");
+                for (ativo, v) in [(p.simbolo.base(), p.qtd), (p.simbolo.cotacao(), -valor)] {
+                    tx.execute(
+                        "INSERT INTO lancamentos (origem, venue, ambiente, conta, ativo, motivo,
+                             valor, registrado_em) VALUES (?1, ?2, ?3, ?4, ?5, 'ajuste', ?6, ?7)",
+                        params![
+                            origem,
+                            imp.venue,
+                            amb,
+                            imp.conta,
+                            ativo,
+                            v.to_string(),
+                            agora
+                        ],
+                    )?;
+                }
+            }
+        }
+        if let Some(c) = &imp.caixa
+            && !c.ajuste.is_zero()
+        {
+            tx.execute(
+                "INSERT INTO lancamentos (origem, venue, ambiente, conta, ativo, motivo, valor,
+                     registrado_em) VALUES (?1, ?2, ?3, ?4, ?5, 'ajuste', ?6, ?7)",
+                params![
+                    format!("importacao/{imp_id}/caixa"),
+                    imp.venue,
+                    amb,
+                    imp.conta,
+                    c.ativo,
+                    c.ajuste.to_string(),
+                    agora
+                ],
+            )?;
+        }
+        if let Some((dia, cap)) = imp.base_do_dia {
+            let dia_txt = dia.format("%Y-%m-%d").to_string();
+            let ja: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM dias_risco WHERE venue = ?1 AND ambiente = ?2
+                     AND conta = ?3 AND dia >= ?4)",
+                params![imp.venue, amb, imp.conta, dia_txt],
+                |r| r.get(0),
+            )?;
+            if !ja {
+                tx.execute(
+                    "INSERT INTO dias_risco (venue, ambiente, conta, dia, capital_inicio,
+                         gravado_em) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![imp.venue, amb, imp.conta, dia_txt, cap.to_string(), agora],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(ResultadoImportacao::Importada {
+            posicoes: imp.posicoes.len(),
+        })
     }
 
     /// Conexão crua, só para testes que precisam burlar a API e provar os gatilhos.

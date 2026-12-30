@@ -271,8 +271,39 @@ CREATE TRIGGER descartes_nao_apaga BEFORE DELETE ON descartes
 BEGIN SELECT RAISE(ABORT, 'descarte não é apagado'); END;
 ";
 
+/// R7.D4: importações de posições do robô Python (`estado/*.json`), uma por venue, ambiente,
+/// conta, mercado e arquivo, e as intenções que cada uma criou. Só inserções.
+const V6: &str = "
+CREATE TABLE importacoes (
+    id       INTEGER PRIMARY KEY,
+    venue    TEXT NOT NULL,
+    ambiente TEXT NOT NULL CHECK (ambiente IN ('demo','producao')),
+    conta    TEXT NOT NULL,
+    mercado  TEXT NOT NULL CHECK (mercado IN ('spot','futuros')),
+    arquivo  TEXT NOT NULL CHECK (length(arquivo) > 0),
+    sha256   TEXT NOT NULL CHECK (length(sha256) = 64),
+    posicoes INTEGER NOT NULL CHECK (posicoes >= 0),
+    em       TEXT NOT NULL,
+    UNIQUE (venue, ambiente, conta, mercado, arquivo)
+);
+CREATE TRIGGER importacoes_imutaveis BEFORE UPDATE ON importacoes
+BEGIN SELECT RAISE(ABORT, 'importação é imutável'); END;
+CREATE TRIGGER importacoes_nao_apaga BEFORE DELETE ON importacoes
+BEGIN SELECT RAISE(ABORT, 'importação não é apagada'); END;
+
+CREATE TABLE intencoes_importadas (
+    intencao_id   INTEGER PRIMARY KEY REFERENCES intencoes (id),
+    importacao_id INTEGER NOT NULL REFERENCES importacoes (id)
+);
+CREATE TRIGGER intencoes_importadas_imutaveis BEFORE UPDATE ON intencoes_importadas
+BEGIN SELECT RAISE(ABORT, 'intenção importada é imutável'); END;
+CREATE TRIGGER intencoes_importadas_nao_apaga BEFORE DELETE ON intencoes_importadas
+BEGIN SELECT RAISE(ABORT, 'intenção importada não é apagada'); END;
+";
+
 /// Migrações em ordem; versões começam em 1 e crescem de 1 em 1.
-pub(crate) const MIGRACOES: &[(i64, &str)] = &[(1, V1), (2, V2), (3, V3), (4, V4), (5, V5)];
+pub(crate) const MIGRACOES: &[(i64, &str)] =
+    &[(1, V1), (2, V2), (3, V3), (4, V4), (5, V5), (6, V6)];
 
 pub(crate) fn ultima_versao() -> i64 {
     MIGRACOES.last().map_or(0, |(v, _)| *v)

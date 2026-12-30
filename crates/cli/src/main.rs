@@ -71,6 +71,10 @@ enum Comando {
         /// Para depois de N ciclos (padrão: não para).
         #[arg(long)]
         ciclos: Option<u64>,
+        /// Pasta do `estado/*.json` do robô Python: as posições abertas lá são importadas uma
+        /// vez, antes do primeiro ciclo (o arquivo nunca é alterado).
+        #[arg(long, default_value = "estado")]
+        estado_python: PathBuf,
     },
     /// Robô ao vivo na Binance. Com `testnet = true` (padrão) usa a conta demo.
     Real {
@@ -87,6 +91,10 @@ enum Comando {
         /// Para depois de N ciclos (padrão: não para).
         #[arg(long)]
         ciclos: Option<u64>,
+        /// Pasta do `estado/*.json` do robô Python: as posições abertas lá são importadas uma
+        /// vez, antes do primeiro ciclo (o arquivo nunca é alterado).
+        #[arg(long, default_value = "estado")]
+        estado_python: PathBuf,
     },
     /// Comandos do operador sobre um banco (podem rodar com o robô ligado).
     Operador {
@@ -260,12 +268,14 @@ fn main() -> Result<()> {
             banco,
             conta,
             ciclos,
+            estado_python,
         } => vivo::paper(
             &cfg,
             &vivo::OpcoesVivo {
                 banco: banco.clone(),
                 conta: conta.clone(),
                 ciclos: *ciclos,
+                estado_python: estado_python.clone(),
             },
         ),
         Comando::Real {
@@ -273,6 +283,7 @@ fn main() -> Result<()> {
             banco,
             conta,
             ciclos,
+            estado_python,
         } => vivo::real(
             &cfg,
             *confirmo_dinheiro_real,
@@ -280,6 +291,7 @@ fn main() -> Result<()> {
                 banco: banco.clone(),
                 conta: conta.clone(),
                 ciclos: *ciclos,
+                estado_python: estado_python.clone(),
             },
         ),
         Comando::Operador { banco, acao } => operador(banco, acao),

@@ -7,6 +7,7 @@
 //! [`Exchange::criar_ordem`]: autotrade_exchange::Exchange::criar_ordem
 
 pub mod emissor;
+pub mod importacao;
 pub mod paper;
 pub mod reconciliador;
 pub mod robo;
@@ -14,6 +15,9 @@ pub mod robo;
 pub use emissor::{
     Decisao, Finalidade, PedidoEmissao, ResultadoEmissao, client_order_id, decision_id, emitir,
     emitir_entrada,
+};
+pub use importacao::{
+    DestinoImportacao, RelatorioImportacao, importar_estado_python, ler_estado_python,
 };
 pub use paper::{CorretoraPaper, ParametrosPaper, VENUE_PAPER, saldos_do_razao};
 pub use reconciliador::{
@@ -35,4 +39,7 @@ pub enum ErroMotor {
     /// A corretora respondeu sobre outra ordem ou conta: nada foi gravado da resposta.
     #[error("resposta inconsistente da corretora: {0}")]
     RespostaInconsistente(String),
+    /// Importação do Python recusada (nada foi gravado).
+    #[error("importação do Python: {0}")]
+    Importacao(String),
 }
