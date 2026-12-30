@@ -13,8 +13,8 @@ Garantir, para cada decisão, **no máximo um envio** e **uma contabilização p
 mesmo com timeout, queda e reinício.
 
 ## Estados locais
-`PREPARADA → EM_ENVIO → (ABERTA | PARCIAL | PREENCHIDA | REJEITADA | INCERTA)`,
-`INCERTA → (ABERTA | PARCIAL | PREENCHIDA | REJEITADA | EM_CONCILIACAO)`,
+`PREPARADA → EM_ENVIO → (ABERTA | PARCIAL | PREENCHIDA | CANCELADA | EXPIRADA | REJEITADA | INCERTA)`,
+`INCERTA → (ABERTA | PARCIAL | PREENCHIDA | CANCELADA | EXPIRADA | REJEITADA | EM_CONCILIACAO)` (ver R15),
 `EM_CONCILIACAO → (ABERTA | PARCIAL | PREENCHIDA | CANCELADA | EXPIRADA | REJEITADA)` (ver R13),
 `ABERTA/PARCIAL → (PREENCHIDA | CANCELADA | EXPIRADA)`.
 
@@ -26,10 +26,14 @@ stateDiagram-v2
     EM_ENVIO --> PREENCHIDA: ACK com fill total
     EM_ENVIO --> PARCIAL: ACK com fill parcial
     EM_ENVIO --> REJEITADA: erro definitivo
+    EM_ENVIO --> EXPIRADA: resposta EXPIRED (ex.: mercado sem liquidez)
+    EM_ENVIO --> CANCELADA: resposta CANCELED
     EM_ENVIO --> INCERTA: timeout / 5xx / queda
     INCERTA --> ABERTA: achada por clientOrderId
     INCERTA --> PREENCHIDA: achada com fills
-    INCERTA --> REJEITADA: ausência comprovada
+    INCERTA --> REJEITADA: achada e mostrada rejeitada pela corretora
+    INCERTA --> CANCELADA: achada cancelada
+    INCERTA --> EXPIRADA: achada expirada
     INCERTA --> EM_CONCILIACAO: inconclusivo após N consultas
     ABERTA --> PARCIAL
     PARCIAL --> PREENCHIDA
@@ -65,6 +69,14 @@ stateDiagram-v2
   `EM_CONCILIACAO`, o símbolo fica bloqueado para novas entradas. (Decisão do revisor, 30/12/2026.)
 - R14. Repetir o mesmo estado é neutro (eventos idempotentes), exceto `PREPARADA` e `EM_ENVIO`,
   que não podem se repetir.
+- R15. Resposta ou consulta que **mostra** a ordem `CANCELED` ou `EXPIRED` é prova e leva
+  `EM_ENVIO` ou `INCERTA` direto a `CANCELADA` ou `EXPIRADA`, sem passar por `EM_CONCILIACAO`.
+  `INCERTA → REJEITADA` só com a corretora mostrando a rejeição; "não encontrada" nunca prova
+  rejeição. (Decisão do revisor, 30/12/2026, pedida na entrega R4.D3.)
+- R16. Novas **entradas** no símbolo (mesma venue, ambiente, conta e mercado) ficam bloqueadas
+  enquanto houver intenção em `EM_ENVIO`, `INCERTA` ou `EM_CONCILIACAO` nele: o resultado da
+  ordem anterior é desconhecido e uma nova entrada poderia dobrar a posição. Saídas e stops
+  seguem. (Decisão do revisor, 30/12/2026.)
 
 ## Critérios de aceite (testes com exchange falsa)
 1. Timeout após aceite + reinício → 1 envio, 1 posição, reserva preservada até confirmação.
