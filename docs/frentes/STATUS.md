@@ -11,7 +11,7 @@ nasce em Rust. Arquitetura: [SPEC-005](../../specs/SPEC-005-arquitetura-rust.md)
 | R0 | Reorganizar: Python vira referência, workspace Cargo, arquivos de paridade | base | **APROVADO** | R0.D1–R0.D4 APROVADO |
 | R1 | Domínio e configuração | base | **APROVADO** | R1.D1, R1.D2 APROVADO |
 | R2 | Indicadores e EMA Cross com paridade | base | **APROVADO** | R2.D1 APROVADO · R2.D2 AJUSTAR → R2.D3 APROVADO |
-| R3 | Backtest e CLI `backtest` com paridade | base / C | **AJUSTAR** (testes de fronteira de stop/alvo e curva no fim do teste) | R3.D1 AJUSTAR · R3.D2 APROVADO · R3.D3 APROVADO |
+| R3 | Backtest e CLI `backtest` com paridade | base / C | **EM REVISÃO** (ajuste entregue em R3.D4) | R3.D1 AJUSTAR · R3.D2 APROVADO · R3.D3 APROVADO |
 | R4 | Exchange falsa, armazenamento SQLite e ciclo de ordens | **A** | aguardando R3 | — |
 | R5 | Risco e reserva transacional | **A** | aguardando R4 | — |
 | R6 | Adaptador Binance Spot (sem rede nos testes) | **A** | aguardando R5 | — |

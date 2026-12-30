@@ -18,7 +18,11 @@ e paridade com os quatro `backtest_*.json`: operações idênticas, erro < 1e-13
 **Pendências registradas**: download de candles (`backtest` sem `--csv`, `--pares`, `--dias`) na
 R6; `paper`/`real` na R7; R13 no começo da R4; `zeroize` na R6.
 
-**Próxima ação**: aguardar a revisão da R3. Não começar a R4 antes do APROVADO.
+**Ajuste**: R3.D1 voltou como AJUSTAR (4 mutações de fronteira não pegas; R3.D2 e R3.D3
+aprovadas). Feito em `da05cda` (R3.D4: stop vendido e alvos no nível exato, último ponto da curva
+no fim do teste; cada teste pega a mutação correspondente). 105 testes Rust.
+
+**Próxima ação**: aguardar a revisão da R3.D4. Não começar a R4 antes do APROVADO.
 
 ## 30/12/2026 — dev: R2 (EM REVISÃO)
 
