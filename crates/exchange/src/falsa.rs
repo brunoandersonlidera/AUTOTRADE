@@ -80,6 +80,9 @@ struct Estado {
     ambiente: Ambiente,
     conta: String,
     taxa: Decimal,
+    /// Ativo da comissão; `None` = cotação do símbolo.
+    ativo_taxa: Option<String>,
+    negocios_falhando: u32,
     fila_criar: VecDeque<Comportamento>,
     fila_cancelar: VecDeque<Cancelamento>,
     consultas_falhando: u32,
@@ -146,7 +149,10 @@ impl Estado {
             qtd,
             preco,
             comissao: qtd * preco * self.taxa,
-            ativo_comissao: o.simbolo.cotacao().to_owned(),
+            ativo_comissao: self
+                .ativo_taxa
+                .clone()
+                .unwrap_or_else(|| o.simbolo.cotacao().to_owned()),
             em: self.agora.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
         };
         self.fills.push(fill.clone());
@@ -311,7 +317,21 @@ impl ExchangeFalsa {
         self
     }
 
-    /// Comissão por fill = qtd × preço × taxa, no ativo de cotação.
+    /// Ativo em que a comissão é cobrada (ex.: BNB ou o próprio ativo base). O valor continua
+    /// `qtd × preço × taxa`; só o ativo muda.
+    pub fn definir_ativo_taxa(&self, ativo: &str) -> &Self {
+        self.estado().ativo_taxa = Some(ativo.to_owned());
+        self
+    }
+
+    /// As próximas `n` chamadas de `negocios` falham com `Indisponivel`.
+    pub fn falhar_negocios(&self, n: u32) -> &Self {
+        self.estado().negocios_falhando = n;
+        self
+    }
+
+    /// Comissão por fill = qtd × preço × taxa, no ativo de cotação (ou no de
+    /// [`ExchangeFalsa::definir_ativo_taxa`]).
     pub fn definir_taxa(&self, taxa: Decimal) -> &Self {
         self.estado().taxa = taxa;
         self
@@ -487,6 +507,10 @@ impl Exchange for ExchangeFalsa {
     fn negocios(&self, simbolo: &Simbolo, desde: &Cursor) -> Result<Vec<Fill>, ErroConsulta> {
         let mut e = self.estado();
         e.contar(Metodo::Negocios);
+        if e.negocios_falhando > 0 {
+            e.negocios_falhando -= 1;
+            return Err(ErroConsulta::Indisponivel("falha programada".into()));
+        }
         let inicio = match desde {
             Cursor::Inicio => 0,
             Cursor::AposNegocio(id) => {

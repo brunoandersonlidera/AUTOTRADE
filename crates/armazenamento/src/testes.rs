@@ -1878,3 +1878,34 @@ fn fill_sem_entrada_do_robo_nao_vira_posicao() {
     );
     assert_eq!(p[0].protecao, None);
 }
+
+#[test]
+fn chave_do_fill_e_conta_simbolo_e_id_do_negocio() {
+    let mut b = Banco::em_memoria().unwrap();
+    let f = fill("701", LadoOrdem::Compra, "1", "10");
+    assert!(b.registrar_fill(&f).unwrap());
+    // ids de negócio não são globais: o mesmo número em outro símbolo é outro negócio
+    let eth = Fill {
+        simbolo: Simbolo::novo("ETH", "USDT").unwrap(),
+        ..f.clone()
+    };
+    assert!(b.registrar_fill(&eth).unwrap());
+    // repetido, mesmo com outros valores (resposta e consulta divergentes), não soma de novo
+    let outro_valor = Fill {
+        qtd: d("5"),
+        preco: d("11"),
+        ..f.clone()
+    };
+    assert!(!b.registrar_fill(&outro_valor).unwrap());
+    assert_eq!(b.total_fills().unwrap(), 2);
+    assert_eq!(
+        b.saldo_lancado("binance", Ambiente::Demo, "principal", "BTC")
+            .unwrap(),
+        d("1")
+    );
+    assert_eq!(
+        b.saldo_lancado("binance", Ambiente::Demo, "principal", "USDT")
+            .unwrap(),
+        d("-20")
+    );
+}

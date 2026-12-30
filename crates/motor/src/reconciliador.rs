@@ -14,11 +14,18 @@
 //!   `REJEITADA`: em `INCERTA` só uma rejeição mostrada pela corretora leva; em
 //!   `EM_CONCILIACAO` só o comando do operador (`Banco::rejeitar_por_operador`).
 //! - Limite de taxa na consulta interrompe o ciclo (as demais intenções ficam para o próximo).
+//! - Um estado **final** mostrado pela corretora (`PREENCHIDA`, `CANCELADA`, `EXPIRADA`) só é
+//!   gravado quando os fills gravados somam o executado que ela mostra (R7.D2). Antes disso a
+//!   intenção fica em `PARCIAL`: fechar sem os fills liberaria a reserva do que foi executado e
+//!   perderia a posição, porque intenção final não é mais consultada.
+//!
+//! [`acompanhar`] segue as intenções `ABERTA` e `PARCIAL` até o desfecho: grava os fills novos
+//! e o estado que a corretora mostra. Também nunca cria nem cancela.
 
 use std::time::Duration;
 
 use autotrade_armazenamento::{Banco, IntencaoGravada, ResultadoConsulta};
-use autotrade_dominio::{DateTime, DecisionId, EstadoOrdem, Intencao, Utc};
+use autotrade_dominio::{DateTime, Decimal, DecisionId, EstadoOrdem, Intencao, Utc};
 use autotrade_exchange::{Cursor, ErroConsulta, Exchange, OrdemRemota};
 
 use crate::ErroMotor;
@@ -102,17 +109,11 @@ pub fn reconciliar(
                     agora,
                 )?;
                 banco.gravar_ordem(&did, Some(&o.id_externo), o.qtd_executada, agora)?;
-                if o.qtd_executada > autotrade_dominio::Decimal::ZERO {
+                if o.qtd_executada > Decimal::ZERO {
                     rel.fills_novos += sincronizar_fills(banco, exchange, venue, i, agora)?;
                 }
-                let depois = levar_ao_estado(
-                    banco,
-                    &did,
-                    antes,
-                    o.estado.estado_local(),
-                    agora,
-                    &mut caminho,
-                )?;
+                let destino = destino_conferido(banco, venue, i, &o)?;
+                let depois = levar_ao_estado(banco, &did, antes, destino, agora, &mut caminho)?;
                 (ResultadoConsulta::Achada, depois)
             }
             Ok(Some(_)) => {
@@ -149,6 +150,121 @@ pub fn reconciliar(
         }
     }
     Ok(rel)
+}
+
+/// Um ciclo de acompanhamento das intenções `ABERTA` e `PARCIAL` da `venue` (R7.D2).
+///
+/// - Ordem achada e conferida: grava a ordem, os fills novos (repetido conta uma vez: chave
+///   venue + ambiente + conta + mercado + símbolo + id do negócio) e o estado que a corretora
+///   mostra, se o domínio permite e os fills cobrem o executado ([`destino_conferido`]). Num
+///   cancelamento parcial, o desfecho `CANCELADA` libera só o que não foi convertido.
+/// - Não achada, outra ordem ou consulta que falha: a intenção fica como está (já existe na
+///   corretora; "não achada" não prova nada) e a consulta é gravada como evidência.
+/// - Estado sem transição a partir do atual (ex.: `ABERTA` → `REJEITADA`): nada muda e a
+///   consulta é gravada com o que a corretora mostrou.
+/// - Limite de taxa interrompe o ciclo.
+pub fn acompanhar(
+    banco: &mut Banco,
+    exchange: &dyn Exchange,
+    venue: &str,
+    agora: DateTime<Utc>,
+) -> Result<RelatorioReconciliacao, ErroMotor> {
+    let vivas = banco.intencoes_nos_estados(&[EstadoOrdem::Aberta, EstadoOrdem::Parcial])?;
+    let mut rel = RelatorioReconciliacao::default();
+    for g in vivas.into_iter().filter(|g| g.venue == venue) {
+        let i = &g.intencao;
+        let did = i.decision_id().clone();
+        let antes = i.estado();
+        let mut caminho = Vec::new();
+        let (resultado, depois) = match exchange
+            .consultar_ordem_por_client_id(i.simbolo(), i.client_order_id())
+        {
+            Ok(Some(o)) if ordem_desta_intencao(i, &o) => {
+                banco.gravar_ordem(&did, Some(&o.id_externo), o.qtd_executada, agora)?;
+                if o.qtd_executada > Decimal::ZERO {
+                    rel.fills_novos += sincronizar_fills(banco, exchange, venue, i, agora)?;
+                }
+                let destino = destino_conferido(banco, venue, i, &o)?;
+                let detalhe = format!("{:?}", o.estado);
+                if destino == antes || antes.pode_ir_para(destino) {
+                    banco.registrar_consulta(&did, ResultadoConsulta::Achada, &detalhe, agora)?;
+                    let d = levar_ao_estado(banco, &did, antes, destino, agora, &mut caminho)?;
+                    (ResultadoConsulta::Achada, d)
+                } else {
+                    banco.registrar_consulta(
+                        &did,
+                        ResultadoConsulta::Falhou,
+                        &format!("corretora mostra {detalhe}, sem transição a partir de {antes}"),
+                        agora,
+                    )?;
+                    (ResultadoConsulta::Falhou, antes)
+                }
+            }
+            Ok(Some(_)) => {
+                banco.registrar_consulta(
+                    &did,
+                    ResultadoConsulta::Falhou,
+                    "resposta de outra ordem",
+                    agora,
+                )?;
+                (ResultadoConsulta::Falhou, antes)
+            }
+            Ok(None) => {
+                banco.registrar_consulta(&did, ResultadoConsulta::NaoEncontrada, "", agora)?;
+                (ResultadoConsulta::NaoEncontrada, antes)
+            }
+            Err(e) => {
+                banco.registrar_consulta(&did, ResultadoConsulta::Falhou, &e.to_string(), agora)?;
+                rel.interrompido = matches!(e, ErroConsulta::LimiteTaxa { .. });
+                (ResultadoConsulta::Falhou, antes)
+            }
+        };
+        rel.itens.push(ItemReconciliacao {
+            decision_id: did,
+            antes,
+            depois,
+            caminho,
+            consulta: Some(resultado),
+        });
+        if rel.interrompido {
+            break;
+        }
+    }
+    Ok(rel)
+}
+
+/// O estado a gravar a partir do que a corretora mostra. Estado final com execução só vale com
+/// os fills gravados somando o executado; até lá, `PARCIAL` (a próxima volta tenta de novo).
+fn destino_conferido(
+    banco: &Banco,
+    venue: &str,
+    i: &Intencao,
+    o: &OrdemRemota,
+) -> Result<EstadoOrdem, ErroMotor> {
+    let destino = o.estado.estado_local();
+    let final_com_execucao = matches!(
+        destino,
+        EstadoOrdem::Preenchida | EstadoOrdem::Cancelada | EstadoOrdem::Expirada
+    ) && o.qtd_executada > Decimal::ZERO;
+    if !final_com_execucao {
+        return Ok(destino);
+    }
+    let gravado: Decimal = banco
+        .fills_da_ordem(
+            venue,
+            i.ambiente(),
+            i.conta(),
+            i.mercado(),
+            i.client_order_id(),
+        )?
+        .iter()
+        .map(|f| f.qtd)
+        .sum();
+    Ok(if gravado < o.qtd_executada {
+        EstadoOrdem::Parcial
+    } else {
+        destino
+    })
 }
 
 fn recente(g: &IntencaoGravada, espera: Duration, agora: DateTime<Utc>) -> bool {

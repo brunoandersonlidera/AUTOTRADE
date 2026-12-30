@@ -1,7 +1,8 @@
 //! Laço do robô ao vivo (R7.D1), na ordem de `referencia/python/robo/robo.py`, com o que o
 //! Python não tinha antes de decidir:
 //!
-//! 0. **Reconciliação** das intenções em `EM_ENVIO`, `INCERTA` e `EM_CONCILIACAO` e **descarte**
+//! 0. **Reconciliação** das intenções em `EM_ENVIO`, `INCERTA` e `EM_CONCILIACAO`,
+//!    **acompanhamento** das `ABERTA` e `PARCIAL` (fills novos e desfecho, R7.D2) e **descarte**
 //!    das `PREPARADA` mais velhas que o prazo (SPEC-003 R17; libera a reserva).
 //! 1. **Stops e alvos** de cada posição aberta, a cada ciclo e antes dos sinais (SPEC-002 R6),
 //!    com o último preço. A posição vem dos fills gravados; stop e alvo foram gravados com a
@@ -39,7 +40,9 @@ use crate::ErroMotor;
 use crate::emissor::{
     Decisao, Finalidade, PedidoEmissao, ResultadoEmissao, emitir, emitir_entrada,
 };
-use crate::reconciliador::{ParametrosReconciliacao, RelatorioReconciliacao, reconciliar};
+use crate::reconciliador::{
+    ParametrosReconciliacao, RelatorioReconciliacao, acompanhar, reconciliar,
+};
 
 /// Tudo o que o laço precisa saber da conta e da estratégia.
 #[derive(Debug, Clone)]
@@ -124,6 +127,8 @@ pub enum Evento {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RelatorioCiclo {
     pub reconciliacao: RelatorioReconciliacao,
+    /// Ordens `ABERTA` e `PARCIAL` seguidas até o desfecho (R7.D2).
+    pub acompanhamento: RelatorioReconciliacao,
     /// `PREPARADA` velhas descartadas (R17).
     pub descartadas: Vec<DecisionId>,
     /// Capital estimado no ciclo; `None` sem saldos (entradas não acontecem).
@@ -210,6 +215,7 @@ impl<'a> Robo<'a> {
             )?,
             ..RelatorioCiclo::default()
         };
+        rel.acompanhamento = acompanhar(self.banco, self.exchange, &self.cfg.venue, agora)?;
         rel.descartadas = self.descartar_velhas(agora)?;
 
         let mut posicoes = self.posicoes()?;

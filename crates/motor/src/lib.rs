@@ -17,7 +17,7 @@ pub use emissor::{
 };
 pub use paper::{CorretoraPaper, ParametrosPaper, VENUE_PAPER, saldos_do_razao};
 pub use reconciliador::{
-    ItemReconciliacao, ParametrosReconciliacao, RelatorioReconciliacao, reconciliar,
+    ItemReconciliacao, ParametrosReconciliacao, RelatorioReconciliacao, acompanhar, reconciliar,
 };
 pub use robo::{ConfigRobo, Evento, MotivoSaida, RelatorioCiclo, Robo};
 

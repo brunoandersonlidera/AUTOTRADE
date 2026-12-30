@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use autotrade_armazenamento::{Banco, NovaReserva, Protecao};
+use autotrade_armazenamento::{Banco, NovaReserva, Protecao, ResultadoConsulta};
 use autotrade_dominio::config::{ConfigRisco, Timeframe};
 use autotrade_dominio::{
     Ambiente, Candle, ClientOrderId, DateTime, Decimal, DecisionId, EstadoOrdem, Intencao,
@@ -953,4 +953,324 @@ fn emitir_entrada_exige_finalidade_de_entrada_e_reserva() {
     assert!(emitir_entrada(&mut b, &f, "binance", &pedido, &p, ok, depois(0)).is_err());
     assert_eq!(b.total_tentativas_envio().unwrap(), 0);
     assert_eq!(f.chamadas(Metodo::CriarOrdem), 0);
+}
+
+// --- R7.D2: fills, taxa em terceiro ativo e desfecho de ordens vivas --------------------------
+
+/// Entrada de 2 BTC a 10 USDT com reserva de 20, emitida direto (sem o laço).
+fn entrada_de_2(f: &ExchangeFalsa, b: &mut Banco, c: Comportamento) -> (DecisionId, ClientOrderId) {
+    use autotrade_motor::{Decisao, Finalidade, PedidoEmissao, emitir};
+    f.definir_preco(&btc(), d("10"));
+    f.programar(c);
+    let pedido = PedidoEmissao {
+        decisao: Decisao {
+            ambiente: Ambiente::Demo,
+            conta: "principal".into(),
+            mercado: Mercado::Spot,
+            simbolo: btc(),
+            candle_em: t0(),
+            lado: LadoOrdem::Compra,
+            finalidade: Finalidade::Entrada,
+        },
+        tipo: TipoOrdem::Mercado,
+        qtd: d("2"),
+        reduzir_apenas: false,
+        versao_politica: "1".into(),
+        reserva: Some(NovaReserva {
+            ativo: "USDT".into(),
+            valor: d("20"),
+        }),
+    };
+    let r = emitir(b, f, "binance", &pedido, depois(0)).unwrap();
+    let did = did_de(&r);
+    let cid = b
+        .intencao(&did)
+        .unwrap()
+        .unwrap()
+        .intencao
+        .client_order_id()
+        .clone();
+    (did, cid)
+}
+
+fn estado(b: &Banco, did: &DecisionId) -> EstadoOrdem {
+    b.intencao(did).unwrap().unwrap().intencao.estado()
+}
+
+fn acompanhar(
+    b: &mut Banco,
+    f: &ExchangeFalsa,
+    min: i64,
+) -> autotrade_motor::RelatorioReconciliacao {
+    autotrade_motor::acompanhar(b, f, "binance", depois(0) + Duration::minutes(min)).unwrap()
+}
+
+#[test]
+fn compra_parcial_seguida_de_cancelamento_conserva_o_executado() {
+    // SPEC-003 R9: reserva 20, fill 0,5 × 10 = 5, cancelamento → libera 15
+    let f = falsa();
+    let mut b = Banco::em_memoria().unwrap();
+    let (did, cid) = entrada_de_2(&f, &mut b, Comportamento::AceitarParcial { qtd: d("0.5") });
+    assert_eq!(estado(&b, &did), EstadoOrdem::Parcial);
+    f.forcar_estado(&btc(), &cid, autotrade_exchange::EstadoRemoto::Cancelada)
+        .unwrap();
+    let r = acompanhar(&mut b, &f, 1);
+    assert_eq!(r.itens[0].depois, EstadoOrdem::Cancelada);
+    let res = b.reserva(&did).unwrap().unwrap();
+    assert_eq!((res.convertido, res.liberado), (d("5"), d("15")));
+    assert_eq!(b.total_fills().unwrap(), 1);
+    assert_eq!(
+        b.saldo_lancado("binance", Ambiente::Demo, "principal", "BTC")
+            .unwrap(),
+        d("0.5")
+    );
+    let p = posicoes(&b, "binance");
+    assert_eq!(p[0].qtd, d("0.5"), "o executado é a posição");
+    // cancelada é final: não é mais consultada; nada foi criado nem cancelado pelo robô
+    let consultas = f.chamadas(Metodo::ConsultarOrdem);
+    assert!(acompanhar(&mut b, &f, 2).itens.is_empty());
+    assert_eq!(f.chamadas(Metodo::ConsultarOrdem), consultas);
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), 1);
+    assert_eq!(f.chamadas(Metodo::CancelarOrdem), 0);
+}
+
+#[test]
+fn fill_depois_da_resposta_e_gravado_uma_vez_e_leva_a_preenchida() {
+    let f = falsa();
+    let mut b = Banco::em_memoria().unwrap();
+    let (did, cid) = entrada_de_2(&f, &mut b, Comportamento::AceitarParcial { qtd: d("0.5") });
+    // sem novidade: continua PARCIAL, consulta gravada
+    let r = acompanhar(&mut b, &f, 1);
+    assert_eq!(
+        (r.itens[0].depois, r.fills_novos),
+        (EstadoOrdem::Parcial, 0)
+    );
+    f.preencher(&btc(), &cid, d("1.5")).unwrap();
+    let r = acompanhar(&mut b, &f, 2);
+    assert_eq!(
+        (r.itens[0].depois, r.fills_novos),
+        (EstadoOrdem::Preenchida, 1)
+    );
+    let res = b.reserva(&did).unwrap().unwrap();
+    assert_eq!((res.convertido, res.liberado), (d("20"), d("0")));
+    assert_eq!(b.total_fills().unwrap(), 2);
+    assert_eq!(b.consultas(&did).unwrap().len(), 2);
+    assert!(acompanhar(&mut b, &f, 3).itens.is_empty());
+    assert_eq!(b.total_fills().unwrap(), 2);
+}
+
+#[test]
+fn estado_final_sem_os_fills_gravados_fica_parcial() {
+    // acompanhamento: a corretora já mostra PREENCHIDA, mas a leitura dos negócios falha
+    let f = falsa();
+    let mut b = Banco::em_memoria().unwrap();
+    let (did, cid) = entrada_de_2(&f, &mut b, Comportamento::AceitarParcial { qtd: d("0.5") });
+    f.preencher(&btc(), &cid, d("1.5")).unwrap();
+    f.falhar_negocios(1);
+    let r = acompanhar(&mut b, &f, 1);
+    assert_eq!(r.itens[0].depois, EstadoOrdem::Parcial);
+    assert_eq!(b.reserva(&did).unwrap().unwrap().estado, "ATIVA");
+    let r = acompanhar(&mut b, &f, 2);
+    assert_eq!(
+        (r.itens[0].depois, r.fills_novos),
+        (EstadoOrdem::Preenchida, 1)
+    );
+
+    // reconciliação: resposta perdida de uma ordem parcial que depois foi cancelada, e a
+    // leitura dos negócios falha. Sem os fills, CANCELADA liberaria os 20 e perderia o 0,5.
+    let f = falsa();
+    let mut b = Banco::em_memoria().unwrap();
+    let (did, cid) = entrada_de_2(
+        &f,
+        &mut b,
+        Comportamento::AceitarParcialETimeout { qtd: d("0.5") },
+    );
+    assert_eq!(estado(&b, &did), EstadoOrdem::Incerta);
+    f.forcar_estado(&btc(), &cid, autotrade_exchange::EstadoRemoto::Cancelada)
+        .unwrap();
+    f.falhar_negocios(1);
+    let cfg = config("binance");
+    let p = cfg.reconciliacao;
+    autotrade_motor::reconciliar(&mut b, &f, "binance", &p, depois(0) + Duration::minutes(1))
+        .unwrap();
+    assert_eq!(estado(&b, &did), EstadoOrdem::Parcial);
+    assert_eq!(b.reserva(&did).unwrap().unwrap().estado, "ATIVA");
+    let r = acompanhar(&mut b, &f, 2);
+    assert_eq!(
+        (r.itens[0].depois, r.fills_novos),
+        (EstadoOrdem::Cancelada, 1)
+    );
+    let res = b.reserva(&did).unwrap().unwrap();
+    assert_eq!((res.convertido, res.liberado), (d("5"), d("15")));
+}
+
+#[test]
+fn acompanhamento_sem_prova_nao_muda_nada() {
+    let f = falsa();
+    let mut b = Banco::em_memoria().unwrap();
+    let (did, cid) = entrada_de_2(&f, &mut b, Comportamento::AceitarParcial { qtd: d("0.5") });
+    f.falhar_consultas(1);
+    assert_eq!(
+        acompanhar(&mut b, &f, 1).itens[0].depois,
+        EstadoOrdem::Parcial
+    );
+    f.ocultar_consultas(1);
+    assert_eq!(
+        acompanhar(&mut b, &f, 2).itens[0].depois,
+        EstadoOrdem::Parcial
+    );
+    // a corretora mostra um estado sem transição a partir de PARCIAL
+    f.forcar_estado(&btc(), &cid, autotrade_exchange::EstadoRemoto::Rejeitada)
+        .unwrap();
+    assert_eq!(
+        acompanhar(&mut b, &f, 3).itens[0].depois,
+        EstadoOrdem::Parcial
+    );
+    let c = b.consultas(&did).unwrap();
+    assert_eq!(c.len(), 3);
+    assert_eq!(
+        c.iter().map(|c| c.resultado).collect::<Vec<_>>(),
+        [
+            ResultadoConsulta::Falhou,
+            ResultadoConsulta::NaoEncontrada,
+            ResultadoConsulta::Falhou
+        ]
+    );
+    assert_eq!(b.reserva(&did).unwrap().unwrap().estado, "ATIVA");
+    // limite de taxa interrompe
+    f.forcar_estado(&btc(), &cid, autotrade_exchange::EstadoRemoto::Parcial)
+        .unwrap();
+    f.limitar_consultas(1);
+    assert!(acompanhar(&mut b, &f, 4).interrompido);
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), 1);
+    assert_eq!(f.chamadas(Metodo::CancelarOrdem), 0);
+}
+
+#[test]
+fn entrada_parcial_que_expira_fica_como_posicao_do_executado() {
+    let f = falsa();
+    f.programar(Comportamento::AceitarParcial { qtd: d("1") });
+    let cfg = config("binance");
+    let mut b = Banco::em_memoria().unwrap();
+    let r = ciclo(&cfg, &mut b, &f, depois(0));
+    let did = did_de(resultado_entrada(&r));
+    assert_eq!(estado(&b, &did), EstadoOrdem::Parcial);
+    let cid = b
+        .intencao(&did)
+        .unwrap()
+        .unwrap()
+        .intencao
+        .client_order_id()
+        .clone();
+    f.forcar_estado(&btc(), &cid, autotrade_exchange::EstadoRemoto::Expirada)
+        .unwrap();
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
+    assert_eq!(r.acompanhamento.itens[0].depois, EstadoOrdem::Expirada);
+    let res = b.reserva(&did).unwrap().unwrap();
+    assert_eq!(res.convertido, d("107"), "1 de 2.33644: a parte executada");
+    assert_eq!(res.liberado, res.valor - d("107"));
+    // a posição é o 1 executado, protegida pelo stop da entrada
+    f.definir_preco(&btc(), d("100"));
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(10));
+    let s = saidas(&r);
+    assert_eq!((s[0].0, s[0].1), (MotivoSaida::Stop, d("1")));
+}
+
+#[test]
+fn taxa_em_terceiro_ativo_e_lancamento_proprio_e_nao_mexe_na_posicao() {
+    let f = falsa();
+    f.definir_taxa(d("0.001")).definir_ativo_taxa("BNB");
+    let cfg = config("binance");
+    let mut b = Banco::em_memoria().unwrap();
+    ciclo(&cfg, &mut b, &f, depois(0));
+    let valor = d(QTD) * d("107");
+    let saldo = |b: &Banco, a: &str| {
+        b.saldo_lancado("binance", Ambiente::Demo, "principal", a)
+            .unwrap()
+    };
+    assert_eq!(saldo(&b, "BTC"), d(QTD));
+    assert_eq!(saldo(&b, "USDT"), -valor, "a taxa não sai da cotação");
+    assert_eq!(saldo(&b, "BNB"), -(valor * d("0.001")));
+    let taxas: Vec<_> = b
+        .lancamentos()
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.motivo == "taxa")
+        .collect();
+    assert_eq!(taxas.len(), 1);
+    assert_eq!(taxas[0].ativo, "BNB");
+    assert_eq!(posicoes(&b, "binance")[0].qtd, d(QTD));
+    // a venda é da posição inteira
+    f.definir_preco(&btc(), d("100"));
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
+    assert_eq!(saidas(&r)[0].1, d(QTD));
+}
+
+#[test]
+fn taxa_no_ativo_base_reduz_o_que_se_pode_vender() {
+    let f = falsa();
+    f.definir_taxa(d("0.001")).definir_ativo_taxa("BTC");
+    let cfg = config("binance");
+    let mut b = Banco::em_memoria().unwrap();
+    ciclo(&cfg, &mut b, &f, depois(0));
+    // comissão = 2.33644 × 107 × 0,001 = 0.25000…, cobrada em "BTC" pela falsa (só o ativo
+    // muda): a posição é o comprado menos ela, e a venda é quantizada para baixo
+    let comissao = d(QTD) * d("107") * d("0.001");
+    let liquida = d(QTD) - comissao;
+    let p = posicoes(&b, "binance");
+    assert_eq!(p[0].qtd, liquida);
+    f.definir_preco(&btc(), d("100"));
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
+    let s = saidas(&r);
+    let passo = d("0.00001");
+    assert_eq!(s[0].1, (liquida / passo).floor() * passo);
+    assert!(s[0].1 < liquida);
+}
+
+#[test]
+fn ordem_aberta_e_acompanhada_ate_preencher_e_so_na_sua_venue() {
+    use autotrade_motor::{Decisao, Finalidade, PedidoEmissao, emitir};
+    let f = falsa();
+    let mut b = Banco::em_memoria().unwrap();
+    let pedido = PedidoEmissao {
+        decisao: Decisao {
+            ambiente: Ambiente::Demo,
+            conta: "principal".into(),
+            mercado: Mercado::Futuros,
+            simbolo: btc(),
+            candle_em: t0(),
+            lado: LadoOrdem::Venda,
+            finalidade: Finalidade::Stop,
+        },
+        tipo: TipoOrdem::StopMercado { disparo: d("100") },
+        qtd: d("1"),
+        reduzir_apenas: true,
+        versao_politica: "1".into(),
+        reserva: None,
+    };
+    // stop na corretora (futuros, reduzir_apenas): a falsa o deixa ABERTA
+    let r = emitir(&mut b, &f, "binance", &pedido, depois(0)).unwrap();
+    let did = did_de(&r);
+    assert_eq!(estado(&b, &did), EstadoOrdem::Aberta);
+    let cid = b
+        .intencao(&did)
+        .unwrap()
+        .unwrap()
+        .intencao
+        .client_order_id()
+        .clone();
+    // outra venue: não é desta conta de corretora
+    let r = autotrade_motor::acompanhar(&mut b, &f, "paper", depois(0)).unwrap();
+    assert!(r.itens.is_empty());
+    assert_eq!(f.chamadas(Metodo::ConsultarOrdem), 0);
+    assert_eq!(
+        acompanhar(&mut b, &f, 1).itens[0].depois,
+        EstadoOrdem::Aberta
+    );
+    f.preencher(&btc(), &cid, d("1")).unwrap();
+    let r = acompanhar(&mut b, &f, 2);
+    assert_eq!(
+        (r.itens[0].depois, r.fills_novos),
+        (EstadoOrdem::Preenchida, 1)
+    );
 }
