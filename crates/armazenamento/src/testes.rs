@@ -1497,7 +1497,7 @@ fn banco_na_versao_3_sobe_e_marca_as_entradas_pelas_reservas() {
         .unwrap();
     }
     let mut b = Banco::abrir(&p.banco()).unwrap();
-    assert_eq!(b.versao_esquema().unwrap(), 6);
+    assert_eq!(b.versao_esquema().unwrap(), 7);
     assert_eq!(reservado(&b).reservado, d("20"));
     b.registrar_fill(&venda("cs", "s1", "2")).unwrap();
     assert_eq!(res(&b, "a").devolvido, d("20"));
@@ -2177,6 +2177,84 @@ fn importacao_e_imutavel() {
         "DELETE FROM importacoes",
         "UPDATE intencoes_importadas SET importacao_id = 9",
         "DELETE FROM intencoes_importadas",
+    ] {
+        assert!(b.conexao().execute(sql, []).is_err(), "{sql}");
+    }
+}
+
+// --- negócio repetido com valores diferentes (R7b.D1) ---------------------------------------
+
+#[test]
+fn negocio_repetido_com_outros_valores_vira_alerta_e_o_gravado_vale() {
+    let mut b = Banco::em_memoria().unwrap();
+    let f = fill("701", LadoOrdem::Compra, "1", "10");
+    assert!(b.registrar_fill(&f).unwrap());
+    // repetido igual, ou igual como número: nada
+    assert!(!b.registrar_fill(&f).unwrap());
+    let mesmo_numero = Fill {
+        qtd: d("1.000"),
+        preco: d("10.0"),
+        ..f.clone()
+    };
+    assert!(!b.registrar_fill(&mesmo_numero).unwrap());
+    assert_eq!(b.total_divergencias_fill().unwrap(), 0);
+
+    // outra quantidade: o gravado vale, e o alerta fica uma vez por versão recebida
+    let outra = Fill {
+        qtd: d("1.5"),
+        ..f.clone()
+    };
+    assert!(!b.registrar_fill(&outra).unwrap());
+    assert!(!b.registrar_fill(&outra).unwrap());
+    let outra_ordem = Fill {
+        client_order_id: ClientOrderId::novo("c-outra").unwrap(),
+        ..f.clone()
+    };
+    assert!(!b.registrar_fill(&outra_ordem).unwrap());
+    assert_eq!(b.total_divergencias_fill().unwrap(), 2);
+    let v = b.divergencias_fill_desde(0).unwrap();
+    assert_eq!(v[0].id_negocio, "701");
+    assert_eq!(v[0].simbolo, btc());
+    assert_eq!(v[0].gravado.qtd, d("1"));
+    assert_eq!(v[0].recebido.qtd, d("1.5"));
+    assert_eq!(v[1].recebido.client_order_id, "c-outra");
+    assert_eq!(b.divergencias_fill_desde(1).unwrap().len(), 1);
+    assert_eq!(b.total_fills().unwrap(), 1);
+    // o razão e a posição continuam com o primeiro
+    let soma: Decimal = b
+        .lancamentos()
+        .unwrap()
+        .iter()
+        .filter(|l| l.ativo == "BTC")
+        .map(|l| l.valor)
+        .sum();
+    assert_eq!(soma, d("1"));
+    // comissão, preço e lado também contam
+    for g in [
+        Fill {
+            comissao: d("0.5"),
+            ..f.clone()
+        },
+        Fill {
+            preco: d("11"),
+            ..f.clone()
+        },
+        Fill {
+            lado: LadoOrdem::Venda,
+            ..f.clone()
+        },
+        Fill {
+            ativo_comissao: "BNB".into(),
+            ..f.clone()
+        },
+    ] {
+        let antes = b.total_divergencias_fill().unwrap();
+        b.registrar_fill(&g).unwrap();
+        assert_eq!(b.total_divergencias_fill().unwrap(), antes + 1, "{g:?}");
+    }
+    for sql in [
+        "UPDATE divergencias_fill SET qtd = '9'",
+        "DELETE FROM divergencias_fill",
     ] {
         assert!(b.conexao().execute(sql, []).is_err(), "{sql}");
     }

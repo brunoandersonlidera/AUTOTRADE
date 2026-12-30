@@ -21,7 +21,8 @@ pub use importacao::{
 };
 pub use paper::{CorretoraPaper, ParametrosPaper, VENUE_PAPER, saldos_do_razao};
 pub use reconciliador::{
-    ItemReconciliacao, ParametrosReconciliacao, RelatorioReconciliacao, acompanhar, reconciliar,
+    ItemReconciliacao, ParametrosReconciliacao, RelatorioLeitura, RelatorioReconciliacao,
+    acompanhar, ler_negocios, reconciliar,
 };
 pub use robo::{ConfigRobo, Evento, MotivoSaida, RelatorioCiclo, Robo};
 

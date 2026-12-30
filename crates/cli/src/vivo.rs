@@ -284,6 +284,13 @@ pub fn corretora_paper<D: Exchange>(
 }
 
 /// Uma linha por evento do ciclo (nada de chave, assinatura ou cabeçalho).
+fn valores_fill(f: &autotrade_armazenamento::ValoresFill) -> String {
+    format!(
+        "{:?} {} a {}, comissão {} {}, ordem {}",
+        f.lado, f.qtd, f.preco, f.comissao, f.ativo_comissao, f.client_order_id
+    )
+}
+
 pub fn resumo_ciclo(rel: &RelatorioCiclo) -> Vec<String> {
     let mut v = Vec::new();
     let r = &rel.reconciliacao;
@@ -314,6 +321,32 @@ pub fn resumo_ciclo(rel: &RelatorioCiclo) -> Vec<String> {
     }
     for d in &rel.descartadas {
         v.push(format!("PREPARADA descartada: {}", d.como_str()));
+    }
+    let n = &rel.negocios;
+    if n.fills_novos > 0 || !n.falhas.is_empty() {
+        v.push(format!(
+            "negócios: {} fills novos{}",
+            n.fills_novos,
+            if n.interrompido {
+                ", interrompida por limite de taxa"
+            } else {
+                ""
+            }
+        ));
+    }
+    for (s, erro) in &n.falhas {
+        v.push(format!(
+            "{s}: leitura de negócios falhou, fica para o próximo ciclo: {erro}"
+        ));
+    }
+    for d in &rel.divergencias {
+        v.push(format!(
+            "ALERTA: negócio {} de {} repetido com valores diferentes (gravado {}; recebido {}); vale o gravado",
+            d.id_negocio,
+            d.simbolo,
+            valores_fill(&d.gravado),
+            valores_fill(&d.recebido)
+        ));
     }
     for e in &rel.eventos {
         v.push(match e {
@@ -755,5 +788,61 @@ mod testes {
             banco_real_padrao(Ambiente::Demo),
             PathBuf::from("estado/paper.db")
         );
+    }
+
+    #[test]
+    fn resumo_mostra_a_leitura_e_alerta_a_divergencia() {
+        use autotrade_armazenamento::{DivergenciaFill, ValoresFill};
+        use autotrade_dominio::LadoOrdem;
+        use autotrade_motor::RelatorioLeitura;
+
+        let btc = Simbolo::novo("BTC", "USDT").unwrap();
+        let valores = |qtd: &str| ValoresFill {
+            client_order_id: "web_1".to_owned(),
+            lado: LadoOrdem::Venda,
+            qtd: d(qtd),
+            preco: d("100"),
+            comissao: d("0"),
+            ativo_comissao: "USDT".to_owned(),
+        };
+        let rel = RelatorioCiclo {
+            negocios: RelatorioLeitura {
+                fills_novos: 2,
+                falhas: vec![(btc.clone(), "limite".to_owned())],
+                interrompido: true,
+            },
+            divergencias: vec![DivergenciaFill {
+                venue: "binance".to_owned(),
+                ambiente: Ambiente::Demo,
+                conta: "principal".to_owned(),
+                mercado: Mercado::Spot,
+                simbolo: btc.clone(),
+                id_negocio: "77".to_owned(),
+                gravado: valores("0.5"),
+                recebido: valores("0.7"),
+                registrada_em: chrono::DateTime::UNIX_EPOCH,
+            }],
+            ..RelatorioCiclo::default()
+        };
+        let linhas = resumo_ciclo(&rel);
+        assert!(
+            linhas.contains(&"negócios: 2 fills novos, interrompida por limite de taxa".to_owned()),
+            "{linhas:?}"
+        );
+        assert!(
+            linhas
+                .iter()
+                .any(|l| l.starts_with("BTC/USDT: leitura de negócios falhou")
+                    && l.ends_with("limite")),
+            "{linhas:?}"
+        );
+        let alerta = linhas
+            .iter()
+            .find(|l| l.starts_with("ALERTA: negócio 77 de BTC/USDT"))
+            .unwrap();
+        assert!(alerta.contains("gravado Venda 0.5 a 100"), "{alerta}");
+        assert!(alerta.contains("recebido Venda 0.7 a 100"), "{alerta}");
+        assert!(alerta.ends_with("vale o gravado"), "{alerta}");
+        assert!(resumo_ciclo(&RelatorioCiclo::default()).is_empty());
     }
 }

@@ -301,9 +301,37 @@ CREATE TRIGGER intencoes_importadas_nao_apaga BEFORE DELETE ON intencoes_importa
 BEGIN SELECT RAISE(ABORT, 'intenção importada não é apagada'); END;
 ";
 
+/// R7b.D1: negócio repetido (mesma chave) com valores diferentes do gravado. O gravado não
+/// muda; cada versão diferente recebida fica registrada uma vez, como alerta.
+const V7: &str = "
+CREATE TABLE divergencias_fill (
+    id             INTEGER PRIMARY KEY,
+    fill_id        INTEGER NOT NULL REFERENCES fills (id),
+    id_externo     TEXT NOT NULL,
+    lado           TEXT NOT NULL CHECK (lado IN ('compra','venda')),
+    qtd            TEXT NOT NULL,
+    preco          TEXT NOT NULL,
+    comissao       TEXT NOT NULL,
+    ativo_comissao TEXT NOT NULL,
+    registrado_em  TEXT NOT NULL,
+    UNIQUE (fill_id, id_externo, lado, qtd, preco, comissao, ativo_comissao)
+);
+CREATE TRIGGER divergencias_fill_imutaveis BEFORE UPDATE ON divergencias_fill
+BEGIN SELECT RAISE(ABORT, 'divergência é imutável'); END;
+CREATE TRIGGER divergencias_fill_nao_apaga BEFORE DELETE ON divergencias_fill
+BEGIN SELECT RAISE(ABORT, 'divergência não é apagada'); END;
+";
+
 /// Migrações em ordem; versões começam em 1 e crescem de 1 em 1.
-pub(crate) const MIGRACOES: &[(i64, &str)] =
-    &[(1, V1), (2, V2), (3, V3), (4, V4), (5, V5), (6, V6)];
+pub(crate) const MIGRACOES: &[(i64, &str)] = &[
+    (1, V1),
+    (2, V2),
+    (3, V3),
+    (4, V4),
+    (5, V5),
+    (6, V6),
+    (7, V7),
+];
 
 pub(crate) fn ultima_versao() -> i64 {
     MIGRACOES.last().map_or(0, |(v, _)| *v)

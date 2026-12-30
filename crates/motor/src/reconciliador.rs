@@ -21,11 +21,17 @@
 //!
 //! [`acompanhar`] segue as intenções `ABERTA` e `PARCIAL` até o desfecho: grava os fills novos
 //! e o estado que a corretora mostra. Também nunca cria nem cancela.
+//!
+//! [`ler_negocios`] lê, a cada ciclo, os negócios dos símbolos dados (o laço passa os que têm
+//! posição do robô) desde o cursor e grava os novos, inclusive os manuais (R7b.D1): é a prova
+//! de uma venda manual. Só lê.
 
 use std::time::Duration;
 
 use autotrade_armazenamento::{Banco, IntencaoGravada, ResultadoConsulta};
-use autotrade_dominio::{DateTime, Decimal, DecisionId, EstadoOrdem, Intencao, Utc};
+use autotrade_dominio::{
+    Ambiente, DateTime, Decimal, DecisionId, EstadoOrdem, Intencao, Mercado, Simbolo, Utc,
+};
 use autotrade_exchange::{Cursor, ErroConsulta, Exchange, OrdemRemota};
 
 use crate::ErroMotor;
@@ -374,6 +380,7 @@ fn levar_ao_estado(
 }
 
 /// Lê os negócios do símbolo desde o cursor e grava os da conta da intenção (idempotente).
+/// Falha na leitura fica para o próximo ciclo: a ordem e o estado já foram gravados.
 fn sincronizar_fills(
     banco: &mut Banco,
     exchange: &dyn Exchange,
@@ -381,32 +388,53 @@ fn sincronizar_fills(
     i: &Intencao,
     agora: DateTime<Utc>,
 ) -> Result<usize, ErroMotor> {
+    let conta = ContaNegocios {
+        venue,
+        ambiente: i.ambiente(),
+        conta: i.conta(),
+        mercado: i.mercado(),
+    };
+    Ok(ler_simbolo(banco, exchange, &conta, i.simbolo(), agora)?.unwrap_or(0))
+}
+
+/// De quem são os negócios lidos.
+struct ContaNegocios<'a> {
+    venue: &'a str,
+    ambiente: Ambiente,
+    conta: &'a str,
+    mercado: Mercado,
+}
+
+/// Negócios novos gravados, ou `Err` com a falha da corretora (nada gravado).
+fn ler_simbolo(
+    banco: &mut Banco,
+    exchange: &dyn Exchange,
+    c: &ContaNegocios<'_>,
+    simbolo: &Simbolo,
+    agora: DateTime<Utc>,
+) -> Result<Result<usize, ErroConsulta>, ErroMotor> {
     let chave = format!(
-        "negocios|{venue}|{:?}|{}|{}|{}",
-        i.ambiente(),
-        i.conta(),
-        i.mercado(),
-        i.simbolo()
+        "negocios|{}|{:?}|{}|{}|{}",
+        c.venue, c.ambiente, c.conta, c.mercado, simbolo
     );
     let cursor = match banco.cursor(&chave)? {
         Some(id) => Cursor::AposNegocio(id),
         None => Cursor::Inicio,
     };
-    let fills = match exchange.negocios(i.simbolo(), &cursor) {
+    let fills = match exchange.negocios(simbolo, &cursor) {
         Ok(f) => f,
-        Err(ErroConsulta::CursorInvalido(_)) => {
-            match exchange.negocios(i.simbolo(), &Cursor::Inicio) {
-                Ok(f) => f,
-                // Fica para o próximo ciclo; a ordem e o estado já foram gravados.
-                Err(_) => return Ok(0),
-            }
-        }
-        Err(_) => return Ok(0),
+        Err(ErroConsulta::CursorInvalido(_)) => match exchange.negocios(simbolo, &Cursor::Inicio) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        },
+        Err(e) => return Ok(Err(e)),
     };
     let mut novos = 0;
     for f in &fills {
-        let desta_conta =
-            f.ambiente == i.ambiente() && f.conta == i.conta() && f.mercado == i.mercado();
+        let desta_conta = f.venue == c.venue
+            && f.ambiente == c.ambiente
+            && f.conta == c.conta
+            && f.mercado == c.mercado;
         if desta_conta && banco.registrar_fill(f)? {
             novos += 1;
         }
@@ -414,7 +442,54 @@ fn sincronizar_fills(
     if let Some(ultimo) = fills.last() {
         banco.gravar_cursor(&chave, &ultimo.id_negocio, agora)?;
     }
-    Ok(novos)
+    Ok(Ok(novos))
+}
+
+/// O que a leitura contínua dos negócios fez num ciclo.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RelatorioLeitura {
+    pub fills_novos: usize,
+    /// Símbolos cuja leitura falhou (ficam para o próximo ciclo).
+    pub falhas: Vec<(Simbolo, String)>,
+    /// Um limite de taxa interrompeu a leitura.
+    pub interrompido: bool,
+}
+
+/// Leitura contínua (R7b.D1): os negócios de cada símbolo desde o cursor, gravados como fills
+/// da conta, inclusive os de ordens manuais. Não muda estado de intenção nem cria ordem. Um
+/// negócio repetido com outros valores fica como alerta (`Banco::divergencias_fill_desde`).
+#[allow(clippy::too_many_arguments)]
+pub fn ler_negocios(
+    banco: &mut Banco,
+    exchange: &dyn Exchange,
+    venue: &str,
+    ambiente: Ambiente,
+    conta: &str,
+    mercado: Mercado,
+    simbolos: &[Simbolo],
+    agora: DateTime<Utc>,
+) -> Result<RelatorioLeitura, ErroMotor> {
+    let c = ContaNegocios {
+        venue,
+        ambiente,
+        conta,
+        mercado,
+    };
+    let mut rel = RelatorioLeitura::default();
+    for s in simbolos {
+        match ler_simbolo(banco, exchange, &c, s, agora)? {
+            Ok(n) => rel.fills_novos += n,
+            Err(e) => {
+                let limite = matches!(e, ErroConsulta::LimiteTaxa { .. });
+                rel.falhas.push((s.clone(), e.to_string()));
+                if limite {
+                    rel.interrompido = true;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(rel)
 }
 
 #[cfg(test)]

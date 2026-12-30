@@ -184,6 +184,31 @@ pub enum ResultadoImportacao {
     },
 }
 
+/// Valores de um fill que podem divergir entre duas leituras do mesmo negócio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValoresFill {
+    pub client_order_id: String,
+    pub lado: LadoOrdem,
+    pub qtd: Decimal,
+    pub preco: Decimal,
+    pub comissao: Decimal,
+    pub ativo_comissao: String,
+}
+
+/// Negócio recebido de novo com valores diferentes dos gravados (R7b.D1). O gravado vale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergenciaFill {
+    pub venue: String,
+    pub ambiente: Ambiente,
+    pub conta: String,
+    pub mercado: Mercado,
+    pub simbolo: Simbolo,
+    pub id_negocio: String,
+    pub gravado: ValoresFill,
+    pub recebido: ValoresFill,
+    pub registrada_em: DateTime<Utc>,
+}
+
 /// Posição aberta pelo robô num símbolo, lida dos fills gravados (spot: só comprada).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PosicaoAberta {
@@ -1166,6 +1191,10 @@ impl Banco {
             ],
         )?;
         if n == 0 {
+            // Repetido: vale o primeiro gravado. Se os valores diferem, fica o alerta (R7b.D1).
+            if registrar_divergencia(&tx, f, &agora)? {
+                tx.commit()?;
+            }
             return Ok(false);
         }
         let fill_id = tx.last_insert_rowid();
@@ -1453,6 +1482,61 @@ impl Banco {
             params![chave, valor, texto::instante(em)],
         )?;
         Ok(())
+    }
+
+    // --- divergências de fill (R7b.D1) -------------------------------------------------------
+
+    /// Quantas divergências de fill estão gravadas (o laço compara antes e depois do ciclo).
+    pub fn total_divergencias_fill(&self) -> Res<u64> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM divergencias_fill", [], |r| r.get(0))?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// Divergências de fill a partir da `n`-ésima (0 = todas), na ordem de registro.
+    pub fn divergencias_fill_desde(&self, n: u64) -> Res<Vec<DivergenciaFill>> {
+        let mut st = self.conn.prepare(
+            "SELECT f.venue, f.ambiente, f.conta, f.mercado, f.simbolo, f.id_negocio,
+                 f.id_externo, f.lado, f.qtd, f.preco, f.comissao, f.ativo_comissao,
+                 d.id_externo, d.lado, d.qtd, d.preco, d.comissao, d.ativo_comissao,
+                 d.registrado_em
+             FROM divergencias_fill d JOIN fills f ON f.id = d.fill_id
+             ORDER BY d.id LIMIT -1 OFFSET ?1",
+        )?;
+        let linhas = st
+            .query_map([i64::try_from(n).unwrap_or(i64::MAX)], |r| {
+                (0..19)
+                    .map(|i| r.get::<_, String>(i))
+                    .collect::<Result<Vec<_>, _>>()
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let valores = |c: &[String]| -> Res<ValoresFill> {
+            Ok(ValoresFill {
+                client_order_id: c[0].clone(),
+                lado: texto::ler_lado(&c[1])?,
+                qtd: texto::ler_decimal(&c[2])?,
+                preco: texto::ler_decimal(&c[3])?,
+                comissao: texto::ler_decimal(&c[4])?,
+                ativo_comissao: c[5].clone(),
+            })
+        };
+        linhas
+            .iter()
+            .map(|c| {
+                Ok(DivergenciaFill {
+                    venue: c[0].clone(),
+                    ambiente: texto::ler_ambiente(&c[1])?,
+                    conta: c[2].clone(),
+                    mercado: texto::ler_mercado(&c[3])?,
+                    simbolo: texto::ler_simbolo(&c[4])?,
+                    id_negocio: c[5].clone(),
+                    gravado: valores(&c[6..12])?,
+                    recebido: valores(&c[12..18])?,
+                    registrada_em: texto::ler_instante(&c[18])?,
+                })
+            })
+            .collect()
     }
 
     // --- importação do robô Python (R7.D4) ---------------------------------------------------
@@ -1862,6 +1946,65 @@ fn mudar_estado(
         }
     }
     Ok((id, t))
+}
+
+/// Compara o fill repetido com o gravado (mesma chave) e grava a divergência, uma vez por versão
+/// recebida. Valores comparados como números (`0.50` = `0.5`). Devolve se gravou algo.
+fn registrar_divergencia(conn: &Connection, f: &Fill, agora: &str) -> Res<bool> {
+    let gravado: Option<(i64, String, String, String, String, String, String)> = conn
+        .query_row(
+            "SELECT id, id_externo, lado, qtd, preco, comissao, ativo_comissao FROM fills
+             WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND mercado = ?4 AND simbolo = ?5
+               AND id_negocio = ?6",
+            params![
+                f.venue,
+                texto::ambiente(f.ambiente),
+                f.conta,
+                texto::mercado(f.mercado),
+                f.simbolo.to_string(),
+                f.id_negocio
+            ],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, cid, lado, qtd, preco, comissao, ativo)) = gravado else {
+        return Ok(false);
+    };
+    let igual = cid == f.client_order_id.como_str()
+        && texto::ler_lado(&lado)? == f.lado
+        && texto::ler_decimal(&qtd)? == f.qtd
+        && texto::ler_decimal(&preco)? == f.preco
+        && texto::ler_decimal(&comissao)? == f.comissao
+        && ativo == f.ativo_comissao;
+    if igual {
+        return Ok(false);
+    }
+    let n = conn.execute(
+        "INSERT INTO divergencias_fill (fill_id, id_externo, lado, qtd, preco, comissao,
+             ativo_comissao, registrado_em) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT DO NOTHING",
+        params![
+            id,
+            f.client_order_id.como_str(),
+            texto::lado(f.lado),
+            f.qtd.normalize().to_string(),
+            f.preco.normalize().to_string(),
+            f.comissao.normalize().to_string(),
+            f.ativo_comissao,
+            agora
+        ],
+    )?;
+    Ok(n > 0)
 }
 
 /// Para chamadas sem decisão de risco (o tipo da closure que nunca roda).

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use autotrade_dominio::config::Timeframe;
 use autotrade_dominio::{
-    Ambiente, Candle, ClientOrderId, DateTime, Decimal, Simbolo, TipoOrdem, Utc,
+    Ambiente, Candle, ClientOrderId, DateTime, Decimal, LadoOrdem, Mercado, Simbolo, TipoOrdem, Utc,
 };
 
 use crate::Exchange;
@@ -83,6 +83,7 @@ struct Estado {
     /// Ativo da comissão; `None` = cotação do símbolo.
     ativo_taxa: Option<String>,
     negocios_falhando: u32,
+    negocios_limitados: u32,
     fila_criar: VecDeque<Comportamento>,
     fila_cancelar: VecDeque<Cancelamento>,
     consultas_falhando: u32,
@@ -275,6 +276,12 @@ impl ExchangeFalsa {
         self
     }
 
+    /// As próximas `n` chamadas de `negocios` devolvem `LimiteTaxa` (60 s).
+    pub fn limitar_negocios(&self, n: u32) -> &Self {
+        self.estado().negocios_limitados = n;
+        self
+    }
+
     /// As próximas `n` chamadas de `consultar_ordem_por_client_id` respondem `None` mesmo que a
     /// ordem exista (atraso de visibilidade da corretora).
     pub fn ocultar_consultas(&self, n: u32) -> &Self {
@@ -392,6 +399,43 @@ impl ExchangeFalsa {
         Ok(())
     }
 
+    /// Negócio feito fora do robô (no site ou no app): sem ordem do robô, com client id
+    /// `web_manual<n>`, ao preço definido para o símbolo, sem comissão. Aparece nos negócios do
+    /// símbolo como qualquer outro.
+    pub fn negocio_manual(
+        &self,
+        simbolo: &Simbolo,
+        lado: LadoOrdem,
+        qtd: Decimal,
+    ) -> Result<Fill, ErroEnvio> {
+        let mut e = self.estado();
+        let preco = *e
+            .precos
+            .get(simbolo)
+            .ok_or_else(|| Estado::rejeitada(COD_SIMBOLO, "Invalid symbol."))?;
+        e.seq_fill += 1;
+        let n = e.seq_fill;
+        let fill = Fill {
+            venue: e.venue.clone(),
+            ambiente: e.ambiente,
+            conta: e.conta.clone(),
+            mercado: Mercado::Spot,
+            simbolo: simbolo.clone(),
+            id_ordem: format!("manual-{n}"),
+            client_order_id: ClientOrderId::novo(format!("web_manual{n}"))
+                .map_err(|_| Estado::rejeitada(COD_FILTRO, "client id"))?,
+            id_negocio: format!("f-{n}"),
+            lado,
+            qtd,
+            preco,
+            comissao: Decimal::ZERO,
+            ativo_comissao: simbolo.cotacao().to_owned(),
+            em: e.agora.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+        };
+        e.fills.push(fill.clone());
+        Ok(fill)
+    }
+
     // --- inspeção --------------------------------------------------------------------------
 
     /// Chamadas feitas ao método, com sucesso ou erro.
@@ -507,6 +551,12 @@ impl Exchange for ExchangeFalsa {
     fn negocios(&self, simbolo: &Simbolo, desde: &Cursor) -> Result<Vec<Fill>, ErroConsulta> {
         let mut e = self.estado();
         e.contar(Metodo::Negocios);
+        if e.negocios_limitados > 0 {
+            e.negocios_limitados -= 1;
+            return Err(ErroConsulta::LimiteTaxa {
+                tentar_apos: Duration::from_secs(60),
+            });
+        }
         if e.negocios_falhando > 0 {
             e.negocios_falhando -= 1;
             return Err(ErroConsulta::Indisponivel("falha programada".into()));

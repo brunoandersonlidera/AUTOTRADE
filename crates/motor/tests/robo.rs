@@ -450,9 +450,10 @@ fn saida_sem_desfecho_impede_outra_saida() {
     let cfg = config("binance");
     let mut b = Banco::em_memoria().unwrap();
     ciclo(&cfg, &mut b, &f, depois(0));
-    // a venda do stop fica incerta e a corretora não responde às consultas
+    // a venda do stop fica incerta e a corretora não responde às consultas nem aos negócios
     f.programar(Comportamento::AceitarETimeout);
     f.falhar_consultas(100);
+    f.falhar_negocios(100);
     f.definir_preco(&btc(), d("100"));
     let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
     assert!(matches!(saidas(&r)[0].2, ResultadoEmissao::Incerta { .. }));
@@ -1273,4 +1274,193 @@ fn ordem_aberta_e_acompanhada_ate_preencher_e_so_na_sua_venue() {
         (r.itens[0].depois, r.fills_novos),
         (EstadoOrdem::Preenchida, 1)
     );
+}
+
+// --- leitura contínua dos negócios (R7b.D1) ---------------------------------------------------
+
+fn eth() -> Simbolo {
+    Simbolo::novo("ETH", "USDT").unwrap()
+}
+
+/// Falsa com BTC e ETH em alta: o primeiro ciclo abre posição nos dois.
+fn falsa_dois() -> ExchangeFalsa {
+    let f = falsa();
+    f.definir_regras(RegrasSimbolo {
+        simbolo: eth(),
+        ..regras()
+    })
+    .definir_preco(&eth(), d("107"))
+    .definir_candles(&eth(), h1(), alta(t0()));
+    f
+}
+
+fn manuais(b: &Banco, cid: &ClientOrderId) -> Vec<autotrade_dominio::Fill> {
+    b.fills_da_ordem("binance", Ambiente::Demo, "principal", Mercado::Spot, cid)
+        .unwrap()
+}
+
+#[test]
+fn venda_manual_e_lida_a_cada_ciclo_e_nao_muda_a_posicao_do_robo() {
+    let f = falsa();
+    let cfg = config("binance");
+    let mut b = Banco::em_memoria().unwrap();
+    ciclo(&cfg, &mut b, &f, depois(0));
+    let manual = f
+        .negocio_manual(&btc(), LadoOrdem::Venda, d("0.5"))
+        .unwrap();
+    let ordens = f.chamadas(Metodo::CriarOrdem);
+
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
+    assert_eq!(r.negocios.fills_novos, 1, "{:?}", r.negocios);
+    assert!(r.negocios.falhas.is_empty() && !r.negocios.interrompido);
+    assert_eq!(manuais(&b, &manual.client_order_id), vec![manual.clone()]);
+    let p = posicoes(&b, "binance");
+    assert_eq!((p.len(), p[0].qtd), (1, d(QTD)), "manual não é do robô");
+    assert!(r.divergencias.is_empty());
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), ordens, "ler não cria ordem");
+
+    // o cursor andou: o mesmo negócio não volta como novo
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(10));
+    assert_eq!(r.negocios.fills_novos, 0);
+    let manual2 = f
+        .negocio_manual(&btc(), LadoOrdem::Venda, d("0.25"))
+        .unwrap();
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(15));
+    assert_eq!(r.negocios.fills_novos, 1);
+    assert_eq!(manuais(&b, &manual2.client_order_id).len(), 1);
+}
+
+#[test]
+fn so_le_os_simbolos_com_posicao_do_robo() {
+    let f = falsa();
+    f.definir_candles(&btc(), h1(), plana(t0()));
+    let cfg = config("binance");
+    let mut b = Banco::em_memoria().unwrap();
+    let manual = f
+        .negocio_manual(&btc(), LadoOrdem::Venda, d("0.5"))
+        .unwrap();
+    let r = ciclo(&cfg, &mut b, &f, depois(0));
+    assert_eq!(r.negocios, Default::default());
+    assert_eq!(f.chamadas(Metodo::Negocios), 0, "sem posição, nada é lido");
+    assert!(manuais(&b, &manual.client_order_id).is_empty());
+
+    // com posição em BTC e ETH nos pares sem posição: uma leitura por ciclo, a de BTC
+    let f = falsa();
+    let mut cfg = config("binance");
+    cfg.pares = vec![btc(), eth()];
+    f.definir_preco(&eth(), d("50"));
+    let mut b = Banco::em_memoria().unwrap();
+    ciclo(&cfg, &mut b, &f, depois(0));
+    assert_eq!(posicoes(&b, "binance").len(), 1);
+    let antes = f.chamadas(Metodo::Negocios);
+    ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
+    assert_eq!(f.chamadas(Metodo::Negocios) - antes, 1);
+}
+
+#[test]
+fn negocio_repetido_com_outros_valores_vira_alerta_no_ciclo() {
+    let f = falsa();
+    let cfg = config("binance");
+    let mut b = Banco::em_memoria().unwrap();
+    ciclo(&cfg, &mut b, &f, depois(0));
+    let manual = f
+        .negocio_manual(&btc(), LadoOrdem::Venda, d("0.5"))
+        .unwrap();
+    // o banco já tinha o mesmo negócio com outra quantidade
+    let gravado = autotrade_dominio::Fill {
+        qtd: d("0.4"),
+        ..manual.clone()
+    };
+    assert!(b.registrar_fill(&gravado).unwrap());
+
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
+    assert_eq!(r.negocios.fills_novos, 0);
+    assert_eq!(r.divergencias.len(), 1, "{:?}", r.divergencias);
+    let dv = &r.divergencias[0];
+    assert_eq!((dv.id_negocio.as_str(), &dv.simbolo), ("f-2", &btc()));
+    assert_eq!((dv.gravado.qtd, dv.recebido.qtd), (d("0.4"), d("0.5")));
+    assert_eq!(
+        manuais(&b, &manual.client_order_id),
+        vec![gravado],
+        "vale o gravado"
+    );
+
+    // o alerta é do ciclo em que apareceu
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(10));
+    assert!(r.divergencias.is_empty());
+    assert_eq!(b.total_divergencias_fill().unwrap(), 1);
+}
+
+#[test]
+fn limite_de_taxa_interrompe_a_leitura_e_outra_falha_nao() {
+    let f = falsa_dois();
+    let mut cfg = config("binance");
+    cfg.pares = vec![btc(), eth()];
+    let mut b = Banco::em_memoria().unwrap();
+    ciclo(&cfg, &mut b, &f, depois(0));
+    assert_eq!(posicoes(&b, "binance").len(), 2);
+    let manual = f
+        .negocio_manual(&eth(), LadoOrdem::Venda, d("0.5"))
+        .unwrap();
+
+    // limite no primeiro símbolo: o segundo nem é lido
+    f.limitar_negocios(1);
+    let antes = f.chamadas(Metodo::Negocios);
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
+    assert_eq!(f.chamadas(Metodo::Negocios) - antes, 1);
+    assert!(r.negocios.interrompido);
+    assert_eq!(r.negocios.falhas.len(), 1);
+    assert_eq!(r.negocios.falhas[0].0, btc());
+    assert!(manuais(&b, &manual.client_order_id).is_empty());
+
+    // outra falha no primeiro: o segundo é lido no mesmo ciclo
+    f.falhar_negocios(1);
+    let antes = f.chamadas(Metodo::Negocios);
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(10));
+    assert_eq!(f.chamadas(Metodo::Negocios) - antes, 2);
+    assert!(!r.negocios.interrompido);
+    assert_eq!(r.negocios.falhas.len(), 1);
+    assert_eq!(r.negocios.fills_novos, 1);
+    assert_eq!(manuais(&b, &manual.client_order_id), vec![manual]);
+}
+
+#[test]
+fn venda_incerta_cujo_negocio_aparece_na_leitura_zera_a_posicao_sem_vender_de_novo() {
+    let f = falsa();
+    let cfg = config("binance");
+    let mut b = Banco::em_memoria().unwrap();
+    ciclo(&cfg, &mut b, &f, depois(0));
+    // a venda do stop executa, mas a resposta se perde e as consultas da ordem falham
+    f.programar(Comportamento::AceitarETimeout);
+    f.falhar_consultas(100);
+    f.definir_preco(&btc(), d("100"));
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
+    assert!(matches!(saidas(&r)[0].2, ResultadoEmissao::Incerta { .. }));
+    // a leitura contínua acha o negócio da venda do robô: a posição zera, nada é vendido
+    let r = ciclo(&cfg, &mut b, &f, depois(3));
+    assert_eq!(r.negocios.fills_novos, 1, "{:?}", r.negocios);
+    assert!(saidas(&r).is_empty(), "{:?}", r.eventos);
+    assert!(posicoes(&b, "binance").is_empty());
+    // a posição é relida depois da leitura: o capital do ciclo já não conta o que foi vendido
+    assert_eq!(r.capital, Some(d("1000")));
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), 2);
+}
+
+#[test]
+fn negocio_de_outra_venue_ou_conta_nao_e_gravado() {
+    let f = falsa();
+    let cfg = config("binance");
+    let mut b = Banco::em_memoria().unwrap();
+    ciclo(&cfg, &mut b, &f, depois(0));
+    let antes = b.total_fills().unwrap();
+    f.definir_conta("outra", "principal");
+    f.negocio_manual(&btc(), LadoOrdem::Venda, d("0.5"))
+        .unwrap();
+    f.definir_conta("binance", "outra");
+    f.negocio_manual(&btc(), LadoOrdem::Venda, d("0.5"))
+        .unwrap();
+    f.definir_conta("binance", "principal");
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
+    assert_eq!(r.negocios.fills_novos, 0);
+    assert_eq!(b.total_fills().unwrap(), antes);
 }
