@@ -1497,7 +1497,7 @@ fn banco_na_versao_3_sobe_e_marca_as_entradas_pelas_reservas() {
         .unwrap();
     }
     let mut b = Banco::abrir(&p.banco()).unwrap();
-    assert_eq!(b.versao_esquema().unwrap(), 4);
+    assert_eq!(b.versao_esquema().unwrap(), 5);
     assert_eq!(reservado(&b).reservado, d("20"));
     b.registrar_fill(&venda("cs", "s1", "2")).unwrap();
     assert_eq!(res(&b, "a").devolvido, d("20"));
@@ -1634,4 +1634,247 @@ fn base_do_dia_de_um_ambiente_nao_vale_para_o_outro() {
     );
     assert_eq!(base_em(&mut b, Ambiente::Demo, "1"), d("1000"));
     assert_eq!(base_em(&mut b, Ambiente::Producao, "1"), d("500"));
+}
+
+// --- R7.D1: proteção, posições e descarte (R17) -----------------------------------------------
+
+fn protecao(stop: &str, alvo: Option<&str>) -> Protecao {
+    Protecao {
+        stop: d(stop),
+        alvo: alvo.map(d),
+    }
+}
+
+fn entrada_protegida(b: &mut Banco, dd: &str, cid: &str, p: &Protecao) {
+    let mut n = nova(dd, cid);
+    n.qtd = d("2");
+    b.inserir_entrada_protegida(
+        "binance",
+        &Intencao::nova(n).unwrap(),
+        &reserva("20"),
+        p,
+        |_| Ok::<(), String>(()),
+    )
+    .unwrap()
+    .unwrap();
+}
+
+fn posicoes(b: &Banco) -> Vec<PosicaoAberta> {
+    b.posicoes_abertas("binance", Ambiente::Demo, "principal", Mercado::Spot)
+        .unwrap()
+}
+
+#[test]
+fn descarte_de_preparada_libera_a_reserva_e_grava_o_motivo() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    assert!(
+        b.descartar_preparada(&did("d1"), "candle velho", t(10))
+            .unwrap()
+    );
+    assert_eq!(estado(&b, "d1"), EstadoOrdem::Cancelada);
+    assert_eq!(res(&b, "d1"), reserva_esperada("20", "0", "LIBERADA"));
+    assert_eq!(
+        b.descarte(&did("d1")).unwrap(),
+        Some(("candle velho".to_owned(), t(10)))
+    );
+    // de novo: nada muda
+    assert!(!b.descartar_preparada(&did("d1"), "outra", t(11)).unwrap());
+    assert_eq!(b.descarte(&did("d1")).unwrap().unwrap().0, "candle velho");
+
+    // depois de EM_ENVIO, nunca
+    entrada_de_2(&mut b, "d2", "c2");
+    entrada_de_2(&mut b, "d3", "c3");
+    b.iniciar_envio(&did("d2"), t(1)).unwrap();
+    assert!(!b.descartar_preparada(&did("d2"), "velha", t(10)).unwrap());
+    assert_eq!(estado(&b, "d2"), EstadoOrdem::EmEnvio);
+    assert_eq!(b.descarte(&did("d2")).unwrap(), None);
+    assert_eq!(res(&b, "d2").estado, "ATIVA");
+
+    // sem motivo, ou intenção que não existe
+    assert!(matches!(
+        b.descartar_preparada(&did("d3"), "  ", t(10)),
+        Err(ErroArmazenamento::Invalida(_))
+    ));
+    assert!(matches!(
+        b.descartar_preparada(&did("nao-existe"), "x", t(10)),
+        Err(ErroArmazenamento::NaoEncontrada(_))
+    ));
+    assert_eq!(estado(&b, "d3"), EstadoOrdem::Preparada);
+}
+
+#[test]
+fn preparada_so_vai_a_cancelada_pelo_descarte() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    assert!(matches!(
+        b.transicionar(&did("d1"), EstadoOrdem::Cancelada, t(10)),
+        Err(ErroArmazenamento::Invalida(_))
+    ));
+    assert_eq!(estado(&b, "d1"), EstadoOrdem::Preparada);
+    assert_eq!(b.descarte(&did("d1")).unwrap(), None);
+}
+
+#[test]
+fn descarte_e_protecao_nao_mudam_nem_somem() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_protegida(&mut b, "d1", "c1", &protecao("9", Some("12")));
+    entrada_de_2(&mut b, "d2", "c2");
+    b.descartar_preparada(&did("d2"), "velha", t(10)).unwrap();
+    for sql in [
+        "UPDATE protecoes SET stop = '1'",
+        "DELETE FROM protecoes",
+        "UPDATE descartes SET motivo = 'x'",
+        "DELETE FROM descartes",
+    ] {
+        assert!(b.conn.execute(sql, []).is_err(), "{sql}");
+    }
+    assert_eq!(
+        b.protecao(&did("d1")).unwrap(),
+        Some(protecao("9", Some("12")))
+    );
+}
+
+#[test]
+fn entrada_protegida_grava_stop_e_alvo_na_mesma_transacao() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_protegida(&mut b, "d1", "c1", &protecao("9", None));
+    assert_eq!(b.protecao(&did("d1")).unwrap(), Some(protecao("9", None)));
+    assert_eq!(res(&b, "d1").valor, d("20"));
+
+    // recusa do risco: nem intenção, nem reserva, nem proteção
+    let mut n = nova("d2", "c2");
+    n.qtd = d("2");
+    let r = b
+        .inserir_entrada_protegida(
+            "binance",
+            &Intencao::nova(n).unwrap(),
+            &reserva("20"),
+            &protecao("9", None),
+            |_| Err("não cabe"),
+        )
+        .unwrap();
+    assert_eq!(r, Err("não cabe"));
+    assert!(b.intencao(&did("d2")).unwrap().is_none());
+    assert_eq!(b.protecao(&did("d2")).unwrap(), None);
+
+    // stop ou alvo que não são positivos
+    for p in [protecao("0", None), protecao("9", Some("-1"))] {
+        let i = Intencao::nova(nova("d3", "c3")).unwrap();
+        assert!(matches!(
+            b.inserir_entrada_protegida(
+                "binance",
+                &i,
+                &reserva("20"),
+                &p,
+                |_| Ok::<(), String>(())
+            ),
+            Err(ErroArmazenamento::Invalida(_))
+        ));
+    }
+    assert!(b.intencao(&did("d3")).unwrap().is_none());
+    // entrada sem proteção (caminho antigo) não tem proteção gravada
+    entrada_de_2(&mut b, "d4", "c4");
+    assert_eq!(b.protecao(&did("d4")).unwrap(), None);
+}
+
+#[test]
+fn posicao_vem_dos_fills_com_a_protecao_da_entrada() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_protegida(&mut b, "d1", "c1", &protecao("9", Some("12")));
+    assert!(posicoes(&b).is_empty(), "sem fill não há posição");
+    aberta(&mut b, "d1");
+    let mut f1 = fill_de("c1", "n1", "1.5");
+    f1.comissao = d("0.0015");
+    f1.ativo_comissao = "BTC".into();
+    let f2 = Fill {
+        preco: d("12"),
+        em: t(7),
+        ..fill_de("c1", "n2", "0.5")
+    };
+    b.registrar_fill(&f1).unwrap();
+    b.registrar_fill(&f2).unwrap();
+    // fill de outra conta, ambiente ou venue não conta
+    for f in [
+        Fill {
+            conta: "outra".into(),
+            ..fill_de("c1", "n3", "5")
+        },
+        Fill {
+            ambiente: Ambiente::Producao,
+            ..fill_de("c1", "n4", "5")
+        },
+        Fill {
+            venue: "paper".into(),
+            ..fill_de("c1", "n5", "5")
+        },
+    ] {
+        b.registrar_fill(&f).unwrap();
+    }
+    let p = posicoes(&b);
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].simbolo, btc());
+    assert_eq!(p[0].qtd, d("1.9985"), "2 comprados − 0.0015 de taxa em BTC");
+    assert_eq!(p[0].entrada, d("10.5"), "(1.5 × 10 + 0.5 × 12) / 2");
+    assert_eq!(p[0].aberta_em, t(5));
+    assert_eq!(p[0].decision_id_entrada, did("d1"));
+    assert_eq!(p[0].protecao, Some(protecao("9", Some("12"))));
+
+    // a venda de tudo fecha a posição
+    let venda = Fill {
+        client_order_id: ClientOrderId::novo("c9").unwrap(),
+        ..fill("n6", LadoOrdem::Venda, "1.9985", "11")
+    };
+    b.registrar_fill(&venda).unwrap();
+    assert!(posicoes(&b).is_empty());
+}
+
+#[test]
+fn posicao_usa_a_entrada_mais_recente_com_fill() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_protegida(&mut b, "d1", "c1", &protecao("9", None));
+    aberta(&mut b, "d1");
+    b.registrar_fill(&fill_de("c1", "n1", "2")).unwrap();
+    b.registrar_fill(&Fill {
+        client_order_id: ClientOrderId::novo("c8").unwrap(),
+        ..fill("n2", LadoOrdem::Venda, "2", "11")
+    })
+    .unwrap();
+    // segunda entrada, com fill; uma terceira sem fill não muda nada
+    entrada_protegida(&mut b, "d2", "c2", &protecao("18", Some("25")));
+    aberta(&mut b, "d2");
+    b.registrar_fill(&Fill {
+        preco: d("20"),
+        ..fill_de("c2", "n3", "1")
+    })
+    .unwrap();
+    entrada_protegida(&mut b, "d3", "c3", &protecao("1", None));
+    let p = posicoes(&b);
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].qtd, d("1"));
+    assert_eq!(p[0].entrada, d("20"));
+    assert_eq!(p[0].decision_id_entrada, did("d2"));
+    assert_eq!(p[0].protecao, Some(protecao("18", Some("25"))));
+}
+
+#[test]
+fn fill_sem_entrada_do_robo_nao_vira_posicao() {
+    let mut b = Banco::em_memoria().unwrap();
+    // compra de uma intenção que não é entrada (ex.: recompra manual registrada)
+    b.inserir_intencao("binance", &intencao("d1", "c1"), None)
+        .unwrap();
+    b.registrar_fill(&fill_de("c1", "n1", "1")).unwrap();
+    assert!(posicoes(&b).is_empty());
+    // entrada antiga, sem proteção: posição aparece sem stop
+    entrada_de_2(&mut b, "d2", "c2");
+    aberta(&mut b, "d2");
+    b.registrar_fill(&fill_de("c2", "n2", "2")).unwrap();
+    let p = posicoes(&b);
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        p[0].qtd,
+        d("3"),
+        "a quantidade soma todos os fills do símbolo"
+    );
+    assert_eq!(p[0].protecao, None);
 }

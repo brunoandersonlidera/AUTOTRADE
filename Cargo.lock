@@ -205,6 +205,7 @@ dependencies = [
  "autotrade-armazenamento",
  "autotrade-binance",
  "autotrade-dominio",
+ "autotrade-estrategia",
  "autotrade-exchange",
  "autotrade-risco",
  "chrono",

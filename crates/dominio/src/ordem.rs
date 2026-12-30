@@ -85,6 +85,9 @@ impl EstadoOrdem {
         matches!(
             (self, para),
             (Preparada, EmEnvio)
+                // R17: descarte de intenção velha que nunca foi à rede (o armazenamento exige
+                // o motivo e só aceita isso por `descartar_preparada`).
+                | (Preparada, Cancelada)
                 | (EmEnvio, Aberta | Parcial | Preenchida | Rejeitada | Incerta)
                 | (
                     Incerta,
@@ -351,7 +354,9 @@ mod testes {
     ];
     // (Parcial, Expirada) também está no texto da SPEC-003 ("ABERTA/PARCIAL → ... EXPIRADA").
     // EM_CONCILIACAO → ...: SPEC-003 R13 (R4.D1). EM_ENVIO/INCERTA → CANCELADA/EXPIRADA: R15.
-    const VALIDAS_EXTRA: [(EstadoOrdem, EstadoOrdem); 11] = [
+    // PREPARADA → CANCELADA: R17 (descarte de intenção velha; decisão do revisor na R5.D3).
+    const VALIDAS_EXTRA: [(EstadoOrdem, EstadoOrdem); 12] = [
+        (Preparada, Cancelada),
         (Parcial, Expirada),
         (EmConciliacao, Aberta),
         (EmConciliacao, Parcial),
@@ -392,7 +397,7 @@ mod testes {
                 }
             }
         }
-        assert_eq!(rejeitadas, 100 - 28);
+        assert_eq!(rejeitadas, 100 - 29);
     }
 
     #[test]

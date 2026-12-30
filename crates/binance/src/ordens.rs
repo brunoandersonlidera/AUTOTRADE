@@ -110,6 +110,13 @@ struct PrecoMedio {
     price: String,
 }
 
+/// `GET /api/v3/ticker/price?symbol=` (peso 2; doc conferida em 30/12/2026).
+#[derive(Deserialize)]
+struct PrecoTicker {
+    symbol: String,
+    price: String,
+}
+
 /// Qual campo traz o `clientOrderId` da ordem: no cancelamento, `clientOrderId` é o id do
 /// próprio cancelamento e o da ordem vem em `origClientOrderId`.
 #[derive(Clone, Copy)]
@@ -555,6 +562,24 @@ impl ClienteBinance {
             .ok()
             .filter(|d| *d > Decimal::ZERO)
             .ok_or_else(|| ErroBinance::RespostaInvalida(format!("avgPrice {:?}", p.price)))
+    }
+
+    /// Último preço negociado (`GET /api/v3/ticker/price`, peso 2). Resposta de outro símbolo
+    /// ou preço que não é positivo é inválida.
+    pub fn ultimo_preco(&self, simbolo: &Simbolo) -> Result<Decimal, ErroBinance> {
+        let nome = nome_binance(simbolo);
+        let p: PrecoTicker = self.get("/api/v3/ticker/price", &[("symbol", nome.clone())])?;
+        if p.symbol != nome {
+            return Err(ErroBinance::RespostaInvalida(format!(
+                "ticker/price de {} pedido para {nome}",
+                p.symbol
+            )));
+        }
+        p.price
+            .parse::<Decimal>()
+            .ok()
+            .filter(|d| *d > Decimal::ZERO)
+            .ok_or_else(|| ErroBinance::RespostaInvalida(format!("ticker/price {:?}", p.price)))
     }
 }
 

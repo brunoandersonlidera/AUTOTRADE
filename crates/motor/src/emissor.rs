@@ -13,7 +13,9 @@
 //! Se o processo cair entre o envio e a gravação da resposta, a intenção fica em `EM_ENVIO` e
 //! o reconciliador (R4.D4) a resolve consultando por `client_order_id`.
 
-use autotrade_armazenamento::{Banco, ErroArmazenamento, NovaReserva, ResultadoEnvio};
+use autotrade_armazenamento::{
+    Banco, ErroArmazenamento, ExposicaoReservada, NovaReserva, Protecao, ResultadoEnvio,
+};
 use autotrade_dominio::{
     Ambiente, ClientOrderId, DateTime, Decimal, DecisionId, EstadoOrdem, Intencao, LadoOrdem,
     Mercado, NovaIntencao, Simbolo, TipoOrdem, Utc,
@@ -66,6 +68,11 @@ pub struct Decisao {
 
 fn instante_ms(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+/// Instante em UTC com milissegundos, o mesmo texto do `decision_id`.
+pub(crate) fn instante_texto(t: DateTime<Utc>) -> String {
+    instante_ms(t)
 }
 
 /// `decision_id` = `v1|ambiente|conta|mercado|BASE/COTACAO|candle (UTC, ms)|lado|finalidade`.
@@ -151,6 +158,12 @@ pub enum ResultadoEmissao {
     /// Entrada num símbolo com intenção em `EM_ENVIO`, `INCERTA` ou `EM_CONCILIACAO` (R13, R16):
     /// nada gravado nem enviado.
     Bloqueada { decision_id: DecisionId },
+    /// A política de risco recusou a entrada dentro da transação da gravação
+    /// ([`emitir_entrada`]): nada gravado nem enviado.
+    Recusada {
+        decision_id: DecisionId,
+        motivo: String,
+    },
     /// A decisão já tinha sido enviada (ou está sendo): nenhuma chamada à corretora.
     JaExistia {
         decision_id: DecisionId,
@@ -213,6 +226,39 @@ pub fn emitir(
     }
 }
 
+/// Como [`emitir`], para a **entrada** do laço ao vivo (R7.D1): grava a intenção com reserva,
+/// stop e alvo, e decide o risco **dentro da mesma transação** (`decidir` recebe o que já está
+/// reservado, com a trava de escrita tomada). Recusa → [`ResultadoEmissao::Recusada`], nada
+/// gravado. A finalidade da decisão tem de ser `Entrada` e a reserva é obrigatória.
+pub fn emitir_entrada<E: std::fmt::Display>(
+    banco: &mut Banco,
+    exchange: &dyn Exchange,
+    venue: &str,
+    pedido: &PedidoEmissao,
+    protecao: &Protecao,
+    decidir: impl FnOnce(&ExposicaoReservada) -> Result<(), E>,
+    agora: DateTime<Utc>,
+) -> Result<ResultadoEmissao, ErroMotor> {
+    if pedido.decisao.finalidade != Finalidade::Entrada {
+        return Err(ErroMotor::DecisaoInvalida(
+            "emitir_entrada só para finalidade Entrada".into(),
+        ));
+    }
+    let reserva = pedido
+        .reserva
+        .as_ref()
+        .ok_or_else(|| ErroMotor::DecisaoInvalida("entrada sem reserva".into()))?;
+    let gravar = |b: &mut Banco, i: &Intencao| {
+        b.inserir_entrada_protegida(venue, i, reserva, protecao, |e| {
+            decidir(e).map_err(|r| r.to_string())
+        })
+    };
+    match preparar_com(banco, venue, pedido, agora, gravar)? {
+        Preparo::Pronta(i) => enviar(banco, exchange, &i, agora),
+        Preparo::JaExistia(r) => Ok(r),
+    }
+}
+
 /// Resultado da etapa de gravação.
 enum Preparo {
     /// Intenção em `PREPARADA`, pronta para `enviar`.
@@ -228,9 +274,27 @@ fn preparar(
     pedido: &PedidoEmissao,
     agora: DateTime<Utc>,
 ) -> Result<Preparo, ErroMotor> {
+    let entrada = pedido.decisao.finalidade == Finalidade::Entrada;
+    let reserva = pedido.reserva.as_ref();
+    preparar_com(banco, venue, pedido, agora, |b, i| {
+        if entrada {
+            b.inserir_entrada(venue, i, reserva).map(Ok)
+        } else {
+            b.inserir_intencao(venue, i, reserva).map(Ok)
+        }
+    })
+}
+
+/// [`preparar`] com a gravação escolhida por quem chama. `gravar` devolve `Ok(Err(motivo))`
+/// quando a política recusou (nada gravado).
+fn preparar_com(
+    banco: &mut Banco,
+    venue: &str,
+    pedido: &PedidoEmissao,
+    agora: DateTime<Utc>,
+    gravar: impl FnOnce(&mut Banco, &Intencao) -> Result<Result<(), String>, ErroArmazenamento>,
+) -> Result<Preparo, ErroMotor> {
     let did = decision_id(&pedido.decisao)?;
-    let dec = &pedido.decisao;
-    let entrada = dec.finalidade == Finalidade::Entrada;
     let nova = Intencao::nova(NovaIntencao {
         decision_id: did.clone(),
         client_order_id: client_order_id(&did)?,
@@ -248,13 +312,12 @@ fn preparar(
 
     // 2. Grava a intenção. Se já existe, vale a gravada (a primeira decisão).
     // Entrada: a checagem do bloqueio (R16) e a gravação são uma transação só.
-    let gravado = if entrada {
-        banco.inserir_entrada(venue, &nova, pedido.reserva.as_ref())
-    } else {
-        banco.inserir_intencao(venue, &nova, pedido.reserva.as_ref())
-    };
-    match gravado {
-        Ok(()) => Ok(Preparo::Pronta(nova)),
+    match gravar(banco, &nova) {
+        Ok(Ok(())) => Ok(Preparo::Pronta(nova)),
+        Ok(Err(motivo)) => Ok(Preparo::JaExistia(ResultadoEmissao::Recusada {
+            decision_id: did,
+            motivo,
+        })),
         Err(ErroArmazenamento::SimboloBloqueado(_)) => {
             Ok(Preparo::JaExistia(ResultadoEmissao::Bloqueada {
                 decision_id: did,

@@ -16,7 +16,7 @@ pub use tipos::{
 };
 
 use autotrade_dominio::config::Timeframe;
-use autotrade_dominio::{Candle, ClientOrderId, Simbolo};
+use autotrade_dominio::{Candle, ClientOrderId, Decimal, Simbolo};
 
 /// Operações com a corretora. `&self` em tudo: implementações guardam estado com mutabilidade
 /// interior (cliente HTTP, relógio, contadores).
@@ -59,4 +59,7 @@ pub trait Exchange {
 
     /// Filtros de quantidade e preço do símbolo.
     fn regras_simbolo(&self, simbolo: &Simbolo) -> Result<RegrasSimbolo, ErroConsulta>;
+
+    /// Último preço negociado do símbolo (o laço confere stops e alvos com ele a cada ciclo).
+    fn preco(&self, simbolo: &Simbolo) -> Result<Decimal, ErroConsulta>;
 }

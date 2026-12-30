@@ -70,6 +70,7 @@ pub enum Metodo {
     CancelarOrdem,
     Candles,
     RegrasSimbolo,
+    Preco,
 }
 
 #[derive(Debug, Default)]
@@ -82,6 +83,8 @@ struct Estado {
     fila_criar: VecDeque<Comportamento>,
     fila_cancelar: VecDeque<Cancelamento>,
     consultas_falhando: u32,
+    precos_falhando: u32,
+    saldos_falhando: u32,
     consultas_limitadas: u32,
     consultas_ocultas: u32,
     precos: HashMap<Simbolo, Decimal>,
@@ -244,6 +247,18 @@ impl ExchangeFalsa {
     /// falham com `Indisponivel`.
     pub fn falhar_consultas(&self, n: u32) -> &Self {
         self.estado().consultas_falhando = n;
+        self
+    }
+
+    /// As próximas `n` chamadas de `saldos` falham com `Indisponivel`.
+    pub fn falhar_saldos(&self, n: u32) -> &Self {
+        self.estado().saldos_falhando = n;
+        self
+    }
+
+    /// As próximas `n` chamadas de `preco` falham com `Indisponivel`.
+    pub fn falhar_precos(&self, n: u32) -> &Self {
+        self.estado().precos_falhando = n;
         self
     }
 
@@ -492,6 +507,10 @@ impl Exchange for ExchangeFalsa {
     fn saldos(&self) -> Result<Vec<Saldo>, ErroConsulta> {
         let mut e = self.estado();
         e.contar(Metodo::Saldos);
+        if e.saldos_falhando > 0 {
+            e.saldos_falhando -= 1;
+            return Err(ErroConsulta::Indisponivel("falha programada".into()));
+        }
         Ok(e.saldos.clone())
     }
 
@@ -547,6 +566,19 @@ impl Exchange for ExchangeFalsa {
         e.regras
             .get(simbolo)
             .cloned()
+            .ok_or_else(|| ErroConsulta::SimboloDesconhecido(simbolo.clone()))
+    }
+
+    fn preco(&self, simbolo: &Simbolo) -> Result<Decimal, ErroConsulta> {
+        let mut e = self.estado();
+        e.contar(Metodo::Preco);
+        if e.precos_falhando > 0 {
+            e.precos_falhando -= 1;
+            return Err(ErroConsulta::Indisponivel("falha programada".into()));
+        }
+        e.precos
+            .get(simbolo)
+            .copied()
             .ok_or_else(|| ErroConsulta::SimboloDesconhecido(simbolo.clone()))
     }
 }
@@ -805,6 +837,27 @@ mod testes {
         ));
         assert_eq!(f.regras_simbolo(&btc()).unwrap().qtd_minima, d("0.001"));
         assert!(f.regras_simbolo(&eth()).is_err());
+    }
+
+    #[test]
+    fn preco_e_saldos_com_falhas_programadas() {
+        let f = ExchangeFalsa::nova();
+        assert_eq!(
+            f.preco(&btc()).unwrap_err(),
+            ErroConsulta::SimboloDesconhecido(btc())
+        );
+        f.definir_preco(&btc(), d("50000"))
+            .definir_saldo("USDT", d("10"), Decimal::ZERO);
+        f.falhar_precos(1).falhar_saldos(1);
+        assert!(matches!(
+            f.preco(&btc()),
+            Err(ErroConsulta::Indisponivel(_))
+        ));
+        assert_eq!(f.preco(&btc()).unwrap(), d("50000"));
+        assert!(matches!(f.saldos(), Err(ErroConsulta::Indisponivel(_))));
+        assert_eq!(f.saldos().unwrap()[0].livre, d("10"));
+        assert_eq!(f.chamadas(Metodo::Preco), 3);
+        assert_eq!(f.chamadas(Metodo::Saldos), 2);
     }
 
     #[test]

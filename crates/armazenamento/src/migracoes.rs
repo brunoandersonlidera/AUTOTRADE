@@ -247,8 +247,32 @@ CREATE TRIGGER dias_risco_nao_apaga BEFORE DELETE ON dias_risco
 BEGIN SELECT RAISE(ABORT, 'base do dia não é apagada'); END;
 ";
 
+/// R7.D1: stop e alvo da posição aberta por uma entrada (gravados na mesma transação da
+/// intenção) e o motivo do descarte de `PREPARADA` velha (SPEC-003 R17).
+const V5: &str = "
+CREATE TABLE protecoes (
+    intencao_id INTEGER PRIMARY KEY REFERENCES intencoes (id),
+    stop        TEXT NOT NULL,
+    alvo        TEXT
+);
+CREATE TRIGGER protecoes_imutaveis BEFORE UPDATE ON protecoes
+BEGIN SELECT RAISE(ABORT, 'proteção é imutável'); END;
+CREATE TRIGGER protecoes_nao_apaga BEFORE DELETE ON protecoes
+BEGIN SELECT RAISE(ABORT, 'proteção não é apagada'); END;
+
+CREATE TABLE descartes (
+    intencao_id INTEGER PRIMARY KEY REFERENCES intencoes (id),
+    motivo      TEXT NOT NULL,
+    em          TEXT NOT NULL
+);
+CREATE TRIGGER descartes_imutaveis BEFORE UPDATE ON descartes
+BEGIN SELECT RAISE(ABORT, 'descarte é imutável'); END;
+CREATE TRIGGER descartes_nao_apaga BEFORE DELETE ON descartes
+BEGIN SELECT RAISE(ABORT, 'descarte não é apagado'); END;
+";
+
 /// Migrações em ordem; versões começam em 1 e crescem de 1 em 1.
-pub(crate) const MIGRACOES: &[(i64, &str)] = &[(1, V1), (2, V2), (3, V3), (4, V4)];
+pub(crate) const MIGRACOES: &[(i64, &str)] = &[(1, V1), (2, V2), (3, V3), (4, V4), (5, V5)];
 
 pub(crate) fn ultima_versao() -> i64 {
     MIGRACOES.last().map_or(0, |(v, _)| *v)

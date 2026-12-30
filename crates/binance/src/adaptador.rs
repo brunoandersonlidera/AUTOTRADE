@@ -18,7 +18,7 @@
 //! a Binance recusa (4xx com código → `Rejeitada`), o que também é seguro.
 
 use autotrade_dominio::config::Timeframe;
-use autotrade_dominio::{Candle, ClientOrderId, Simbolo};
+use autotrade_dominio::{Candle, ClientOrderId, Decimal, Simbolo};
 use autotrade_exchange::{
     Cursor, ErroConsulta, ErroEnvio, Exchange, Fill, OrdemRemota, PedidoOrdem, RegrasSimbolo,
     RespostaCancelamento, RespostaOrdem, Saldo,
@@ -136,6 +136,11 @@ impl Exchange for ClienteBinance {
     fn regras_simbolo(&self, simbolo: &Simbolo) -> Result<RegrasSimbolo, ErroConsulta> {
         self.info_vigente(simbolo)
             .and_then(|i| i.regras())
+            .map_err(|e| erro_consulta(e, simbolo))
+    }
+
+    fn preco(&self, simbolo: &Simbolo) -> Result<Decimal, ErroConsulta> {
+        self.ultimo_preco(simbolo)
             .map_err(|e| erro_consulta(e, simbolo))
     }
 }

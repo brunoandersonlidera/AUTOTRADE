@@ -119,6 +119,30 @@ pub struct ExposicaoReservada {
     pub reservas_ativas: u32,
 }
 
+/// Stop e alvo da posição que uma entrada abre (R7.D1). Gravados com a intenção, na mesma
+/// transação: uma posição do robô nunca existe sem eles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Protecao {
+    pub stop: Decimal,
+    pub alvo: Option<Decimal>,
+}
+
+/// Posição aberta pelo robô num símbolo, lida dos fills gravados (spot: só comprada).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PosicaoAberta {
+    pub simbolo: Simbolo,
+    /// Compras − vendas − comissão paga no ativo base, em todos os fills do símbolo.
+    pub qtd: Decimal,
+    /// Entrada mais recente com fill no símbolo.
+    pub decision_id_entrada: DecisionId,
+    /// Preço médio dos fills dessa entrada.
+    pub entrada: Decimal,
+    /// Primeiro fill dessa entrada.
+    pub aberta_em: DateTime<Utc>,
+    /// `None` só para entradas gravadas sem proteção (antes da R7.D1).
+    pub protecao: Option<Protecao>,
+}
+
 /// Base da perda diária gravada (SPEC-002 P8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseDia {
@@ -288,7 +312,7 @@ impl Banco {
         i: &Intencao,
         reserva: Option<&NovaReserva>,
     ) -> Res<()> {
-        self.inserir(venue, i, reserva, false, SEM_DECISAO)
+        self.inserir(venue, i, reserva, None, false, SEM_DECISAO)
             .map(sem_recusa)
     }
 
@@ -302,7 +326,7 @@ impl Banco {
         i: &Intencao,
         reserva: Option<&NovaReserva>,
     ) -> Res<()> {
-        self.inserir(venue, i, reserva, true, SEM_DECISAO)
+        self.inserir(venue, i, reserva, None, true, SEM_DECISAO)
             .map(sem_recusa)
     }
 
@@ -324,7 +348,23 @@ impl Banco {
         reserva: &NovaReserva,
         decidir: impl FnOnce(&ExposicaoReservada) -> Result<(), E>,
     ) -> Res<Result<(), E>> {
-        self.inserir(venue, i, Some(reserva), true, Some(decidir))
+        self.inserir(venue, i, Some(reserva), None, true, Some(decidir))
+    }
+
+    /// Como [`Banco::inserir_entrada_avaliada`], gravando também o stop e o alvo da posição
+    /// (R7.D1), na mesma transação. É o caminho das entradas do laço ao vivo.
+    pub fn inserir_entrada_protegida<E>(
+        &mut self,
+        venue: &str,
+        i: &Intencao,
+        reserva: &NovaReserva,
+        protecao: &Protecao,
+        decidir: impl FnOnce(&ExposicaoReservada) -> Result<(), E>,
+    ) -> Res<Result<(), E>> {
+        if protecao.stop <= Decimal::ZERO || protecao.alvo.is_some_and(|a| a <= Decimal::ZERO) {
+            return Err(ErroArmazenamento::Invalida("stop ou alvo ≤ 0"));
+        }
+        self.inserir(venue, i, Some(reserva), Some(protecao), true, Some(decidir))
     }
 
     /// O que está reservado agora (fora de transação; para relatório e testes).
@@ -343,6 +383,7 @@ impl Banco {
         venue: &str,
         i: &Intencao,
         reserva: Option<&NovaReserva>,
+        protecao: Option<&Protecao>,
         exigir_simbolo_livre: bool,
         decidir: Option<impl FnOnce(&ExposicaoReservada) -> Result<(), E>>,
     ) -> Res<Result<(), E>> {
@@ -437,8 +478,14 @@ impl Banco {
                 )
             })
         })?;
+        let id = tx.last_insert_rowid();
+        if let Some(p) = protecao {
+            tx.execute(
+                "INSERT INTO protecoes (intencao_id, stop, alvo) VALUES (?1, ?2, ?3)",
+                params![id, p.stop.to_string(), p.alvo.map(|a| a.to_string())],
+            )?;
+        }
         if let Some(r) = reserva {
-            let id = tx.last_insert_rowid();
             tx.execute(
                 "INSERT INTO reservas (intencao_id, venue, ambiente, conta, ativo, valor, estado,
                      criada_em, atualizada_em)
@@ -648,6 +695,191 @@ impl Banco {
             })
         })
         .transpose()
+    }
+
+    // --- descarte de PREPARADA velha (SPEC-003 R17) -----------------------------------------
+
+    /// Leva uma intenção ainda em `PREPARADA` (nada foi à rede) a `CANCELADA`, libera a reserva
+    /// inteira e grava o motivo, numa transação. Devolve `false`, sem mudar nada, se ela já
+    /// saiu de `PREPARADA` (um emissor começou o envio): depois de `EM_ENVIO`, nunca descarta.
+    pub fn descartar_preparada(
+        &mut self,
+        d: &DecisionId,
+        motivo: &str,
+        em: DateTime<Utc>,
+    ) -> Res<bool> {
+        if motivo.trim().is_empty() {
+            return Err(ErroArmazenamento::Invalida("descarte sem motivo"));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let estado: String = tx
+            .query_row(
+                "SELECT estado FROM intencoes WHERE decision_id = ?1",
+                [d.como_str()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| ErroArmazenamento::NaoEncontrada(d.como_str().to_owned()))?;
+        if texto::ler_estado(&estado)? != EstadoOrdem::Preparada {
+            return Ok(false);
+        }
+        let (id, _) = mudar_estado(&tx, d, EstadoOrdem::Cancelada, em, Origem::Descarte)?;
+        tx.execute(
+            "INSERT INTO descartes (intencao_id, motivo, em) VALUES (?1, ?2, ?3)",
+            params![id, motivo, texto::instante(em)],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Motivo e instante do descarte da intenção, se houve.
+    pub fn descarte(&self, d: &DecisionId) -> Res<Option<(String, DateTime<Utc>)>> {
+        let r: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT x.motivo, x.em FROM descartes x JOIN intencoes i ON i.id = x.intencao_id
+                 WHERE i.decision_id = ?1",
+                [d.como_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        r.map(|(m, em)| Ok((m, texto::ler_instante(&em)?)))
+            .transpose()
+    }
+
+    // --- posições do robô (R7.D1) ---------------------------------------------------------
+
+    /// Stop e alvo gravados com a intenção, se houver.
+    pub fn protecao(&self, d: &DecisionId) -> Res<Option<Protecao>> {
+        let r: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT p.stop, p.alvo FROM protecoes p JOIN intencoes i ON i.id = p.intencao_id
+                 WHERE i.decision_id = ?1",
+                [d.como_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        r.map(|(s, a)| {
+            Ok(Protecao {
+                stop: texto::ler_decimal(&s)?,
+                alvo: a.as_deref().map(texto::ler_decimal).transpose()?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Posições do robô na venue, ambiente, conta e mercado, a partir dos fills gravados.
+    ///
+    /// Por símbolo: `qtd` = compras − vendas − comissão paga no ativo base. Só entra quem tem
+    /// `qtd > 0` e ao menos uma entrada com fill; a entrada que vale (preço médio, abertura,
+    /// stop e alvo) é a mais recente com fill. Spot: a posição é sempre comprada; futuros
+    /// chegam na R8.
+    pub fn posicoes_abertas(
+        &self,
+        venue: &str,
+        ambiente: Ambiente,
+        conta: &str,
+        mercado: Mercado,
+    ) -> Res<Vec<PosicaoAberta>> {
+        let amb = texto::ambiente(ambiente);
+        let merc = texto::mercado(mercado);
+        let mut st = self.conn.prepare(
+            "SELECT simbolo, lado, qtd, preco, comissao, ativo_comissao, id_externo, em
+             FROM fills WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND mercado = ?4
+             ORDER BY id",
+        )?;
+        let linhas = st
+            .query_map(params![venue, amb, conta, merc], |r| {
+                Ok([
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ])
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        // símbolo → (qtd líquida, fills por client id: Σqtd, Σqtd×preço, primeiro instante)
+        type PorOrdem = std::collections::HashMap<String, (Decimal, Decimal, DateTime<Utc>)>;
+        let mut por_simbolo: std::collections::BTreeMap<String, (Simbolo, Decimal, PorOrdem)> =
+            std::collections::BTreeMap::new();
+        for c in &linhas {
+            let simbolo = texto::ler_simbolo(&c[0])?;
+            let lado = texto::ler_lado(&c[1])?;
+            let qtd = texto::ler_decimal(&c[2])?;
+            let preco = texto::ler_decimal(&c[3])?;
+            let comissao = texto::ler_decimal(&c[4])?;
+            let em = texto::ler_instante(&c[7])?;
+            let base_paga = c[5] == simbolo.base();
+            let e = por_simbolo
+                .entry(c[0].clone())
+                .or_insert_with(|| (simbolo, Decimal::ZERO, PorOrdem::new()));
+            match lado {
+                LadoOrdem::Compra => e.1 += qtd,
+                LadoOrdem::Venda => e.1 -= qtd,
+            }
+            if base_paga {
+                e.1 -= comissao;
+            }
+            let o =
+                e.2.entry(c[6].clone())
+                    .or_insert((Decimal::ZERO, Decimal::ZERO, em));
+            o.0 += qtd;
+            o.1 += qtd * preco;
+        }
+        let mut st = self.conn.prepare(
+            "SELECT i.decision_id, i.simbolo, i.id_externo, p.stop, p.alvo
+             FROM intencoes i LEFT JOIN protecoes p ON p.intencao_id = i.id
+             WHERE i.venue = ?1 AND i.ambiente = ?2 AND i.conta = ?3 AND i.mercado = ?4
+               AND i.entrada = 1 AND i.lado = 'compra'
+             ORDER BY i.id DESC",
+        )?;
+        let entradas = st
+            .query_map(params![venue, amb, conta, merc], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut abertas = Vec::new();
+        for (nome, (simbolo, qtd, por_ordem)) in por_simbolo {
+            if qtd <= Decimal::ZERO {
+                continue;
+            }
+            let achada = entradas
+                .iter()
+                .filter(|e| e.1 == nome)
+                .find_map(|e| por_ordem.get(&e.2).map(|o| (e, o)));
+            let Some(((did, _, _, stop, alvo), (soma_qtd, soma_valor, primeiro))) = achada else {
+                continue;
+            };
+            let protecao = match stop {
+                Some(s) => Some(Protecao {
+                    stop: texto::ler_decimal(s)?,
+                    alvo: alvo.as_deref().map(texto::ler_decimal).transpose()?,
+                }),
+                None => None,
+            };
+            abertas.push(PosicaoAberta {
+                simbolo,
+                qtd,
+                decision_id_entrada: DecisionId::novo(did.clone())?,
+                entrada: *soma_valor / *soma_qtd,
+                aberta_em: *primeiro,
+                protecao,
+            });
+        }
+        Ok(abertas)
     }
 
     // --- base da perda diária (SPEC-002 P8) -------------------------------------------------
@@ -1270,6 +1502,8 @@ fn simbolo_pendente(
 enum Origem {
     Sistema,
     Operador,
+    /// Descarte de `PREPARADA` velha (R17), com motivo gravado em `descartes`.
+    Descarte,
 }
 
 /// Lê o estado, valida pelo domínio e grava (com `WHERE estado = antigo`). Devolve o id da
@@ -1290,6 +1524,13 @@ fn mudar_estado(
         .optional()?
         .ok_or_else(|| ErroArmazenamento::NaoEncontrada(d.como_str().to_owned()))?;
     let atual = texto::ler_estado(&atual)?;
+    if (atual == EstadoOrdem::Preparada && para == EstadoOrdem::Cancelada)
+        != (origem == Origem::Descarte)
+    {
+        return Err(ErroArmazenamento::Invalida(
+            "PREPARADA → CANCELADA só por descartar_preparada, e o descarte só faz isso (R17)",
+        ));
+    }
     if atual == EstadoOrdem::EmConciliacao
         && para == EstadoOrdem::Rejeitada
         && origem != Origem::Operador

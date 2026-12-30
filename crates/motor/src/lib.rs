@@ -1,19 +1,25 @@
 //! Laço ao vivo, emissor, reconciliador e paper.
 //!
-//! Hoje: o emissor de ordens (R4.D3) e o reconciliador (R4.D4). Só o emissor chama [`Exchange::criar_ordem`], uma vez
+//! O laço do robô (R7.D1, [`Robo`]), a corretora paper ([`CorretoraPaper`]), o emissor de
+//! ordens (R4.D3) e o reconciliador (R4.D4). Só o emissor chama [`Exchange::criar_ordem`], uma vez
 //! por decisão, depois de gravar `EM_ENVIO`; nada aqui reenvia criação ou cancelamento.
 //!
 //! [`Exchange::criar_ordem`]: autotrade_exchange::Exchange::criar_ordem
 
 pub mod emissor;
+pub mod paper;
 pub mod reconciliador;
+pub mod robo;
 
 pub use emissor::{
     Decisao, Finalidade, PedidoEmissao, ResultadoEmissao, client_order_id, decision_id, emitir,
+    emitir_entrada,
 };
+pub use paper::{CorretoraPaper, ParametrosPaper, VENUE_PAPER, saldos_do_razao};
 pub use reconciliador::{
     ItemReconciliacao, ParametrosReconciliacao, RelatorioReconciliacao, reconciliar,
 };
+pub use robo::{ConfigRobo, Evento, MotivoSaida, RelatorioCiclo, Robo};
 
 use autotrade_armazenamento::ErroArmazenamento;
 use autotrade_dominio::ErroDominio;

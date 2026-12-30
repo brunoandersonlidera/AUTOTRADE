@@ -14,7 +14,7 @@ use autotrade_dominio::{
 use autotrade_exchange::{Cursor, ErroConsulta, ErroEnvio, EstadoRemoto, Exchange, PedidoOrdem};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const CONTA: &str = "conta-teste";
@@ -652,4 +652,50 @@ fn saldos_da_conta() {
         c.cliente().saldos(),
         Err(ErroConsulta::Indisponivel(_))
     ));
+}
+
+#[test]
+fn preco_vem_do_ticker_e_e_conferido() {
+    let c = Cenario::vazio();
+    c.rt.block_on(
+        Mock::given(method("GET"))
+            .and(path("/api/v3/ticker/price"))
+            .and(query_param("symbol", "BTCUSDT"))
+            .respond_with(ok(json!({"symbol": "BTCUSDT", "price": "4.00000200"})))
+            .mount(&c.servidor),
+    );
+    assert_eq!(c.cliente().preco(&btc()).unwrap(), d("4.00000200"));
+    let p = c.pedidos_em("/api/v3/ticker/price");
+    assert_eq!(p.len(), 1);
+    // pedido público: sem chave nem assinatura
+    assert!(p[0].headers.get("X-MBX-APIKEY").is_none());
+    assert!(!p[0].url.query().unwrap_or("").contains("signature"));
+
+    for corpo in [
+        json!({"symbol": "ETHUSDT", "price": "4.0"}),
+        json!({"symbol": "BTCUSDT", "price": "0"}),
+        json!({"symbol": "BTCUSDT", "price": "-1"}),
+        json!({"symbol": "BTCUSDT", "price": "abc"}),
+        json!({"symbol": "BTCUSDT"}),
+    ] {
+        let c = Cenario::vazio();
+        c.responder("GET", "/api/v3/ticker/price", ok(corpo.clone()));
+        assert!(
+            matches!(
+                c.cliente().preco(&btc()),
+                Err(ErroConsulta::Indisponivel(_))
+            ),
+            "{corpo}"
+        );
+    }
+    let c = Cenario::vazio();
+    c.responder(
+        "GET",
+        "/api/v3/ticker/price",
+        erro(400, -1121, "Invalid symbol."),
+    );
+    assert_eq!(
+        c.cliente().preco(&btc()).unwrap_err(),
+        ErroConsulta::SimboloDesconhecido(btc())
+    );
 }

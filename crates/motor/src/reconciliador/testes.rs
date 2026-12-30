@@ -647,6 +647,10 @@ impl Exchange for Adulterada<'_> {
     ) -> Result<autotrade_exchange::RegrasSimbolo, ErroConsulta> {
         self.0.regras_simbolo(s)
     }
+
+    fn preco(&self, s: &Simbolo) -> Result<autotrade_dominio::Decimal, ErroConsulta> {
+        self.0.preco(s)
+    }
 }
 
 #[test]
