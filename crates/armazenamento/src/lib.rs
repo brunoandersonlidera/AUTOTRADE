@@ -6,7 +6,11 @@
 //! - Toda mudança de estado de intenção passa por [`EstadoOrdem::validar`] (domínio) numa
 //!   transação `IMMEDIATE`; gatilhos no banco repetem as regras que não podem falhar: estado
 //!   terminal não reabre, campos da intenção são imutáveis, no máximo uma tentativa de envio por
-//!   intenção, fills e lançamentos só recebem inserções.
+//!   intenção, fills e lançamentos só recebem inserções; reserva com valor e chaves imutáveis,
+//!   que só muda enquanto `ATIVA` e nunca é apagada.
+//! - Reserva (R5.D2): gravada com a intenção, convertida pelos fills e encerrada no desfecho, na
+//!   mesma transação de cada um (ver [`NovaReserva`]). [`Banco::inserir_entrada_avaliada`]
+//!   decide o risco dentro da transação da entrada.
 //! - Nomes genéricos (SPEC-006): `venue` (corretora ou rede), `conta` e `id_externo` com
 //!   `tipo_id_externo` (hoje só `client_order_id`).
 
@@ -61,7 +65,15 @@ fn duplicada(e: rusqlite::Error, o_que: impl FnOnce() -> String) -> ErroArmazena
     }
 }
 
-/// Reserva criada junto com a intenção (R2 da SPEC-003). As regras de liberação chegam na R5.
+/// Reserva criada junto com a intenção (R2 da SPEC-003), no ativo do orçamento.
+///
+/// Ciclo (R5.D2), sempre na mesma transação que o causa:
+/// - cada fill converte a parte proporcional à quantidade executada:
+///   `convertido = valor × executado / qtd da intenção` (nunca acima do valor);
+/// - `PREENCHIDA` converte o restante (estado `CONVERTIDA`);
+/// - `REJEITADA`, `CANCELADA` e `EXPIRADA` liberam o que não foi convertido (R9: reserva 20 e
+///   fill de 0,5 de 2 → converte 5 e libera 15). O estado fica `CONVERTIDA` se algo foi
+///   convertido e `LIBERADA` se nada foi.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NovaReserva {
     pub ativo: String,
@@ -75,6 +87,22 @@ pub struct Reserva {
     pub liberado: Decimal,
     pub convertido: Decimal,
     pub estado: String,
+}
+
+impl Reserva {
+    /// O que ainda ocupa o orçamento: `valor − liberado − convertido`.
+    pub fn restante(&self) -> Decimal {
+        self.valor - self.liberado - self.convertido
+    }
+}
+
+/// O que está reservado numa venue, ambiente e conta, lido dentro da transação da entrada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExposicaoReservada {
+    /// Soma do restante das reservas `ATIVAS` no ativo pedido.
+    pub reservado: Decimal,
+    /// Reservas `ATIVAS` em qualquer ativo: as entradas que ainda não tiveram desfecho.
+    pub reservas_ativas: u32,
 }
 
 /// Intenção lida do banco.
@@ -239,7 +267,8 @@ impl Banco {
         i: &Intencao,
         reserva: Option<&NovaReserva>,
     ) -> Res<()> {
-        self.inserir(venue, i, reserva, false)
+        self.inserir(venue, i, reserva, false, SEM_DECISAO)
+            .map(sem_recusa)
     }
 
     /// Como [`Banco::inserir_intencao`], para uma **entrada**: na mesma transação, recusa com
@@ -252,16 +281,50 @@ impl Banco {
         i: &Intencao,
         reserva: Option<&NovaReserva>,
     ) -> Res<()> {
-        self.inserir(venue, i, reserva, true)
+        self.inserir(venue, i, reserva, true, SEM_DECISAO)
+            .map(sem_recusa)
     }
 
-    fn inserir(
+    /// Como [`Banco::inserir_entrada`], com reserva obrigatória e uma decisão de risco tomada
+    /// **dentro da mesma transação `IMMEDIATE`** (R5.D2). `decidir` recebe o que já está
+    /// reservado (lido com a trava de escrita tomada) e aprova ou recusa. Duas conexões que
+    /// pedem ao mesmo tempo são servidas uma depois da outra, e a segunda já vê a reserva da
+    /// primeira.
+    ///
+    /// - `Ok(Ok(()))`: intenção e reserva gravadas.
+    /// - `Ok(Err(recusa))`: `decidir` recusou; nada foi gravado.
+    /// - `Err(_)`: erro do banco, `SimboloBloqueado` (conferido antes de `decidir`) ou
+    ///   `Duplicada` (a decisão já existe; `decidir` não é chamada, para a retomada não ser
+    ///   recusada pela própria reserva).
+    pub fn inserir_entrada_avaliada<E>(
+        &mut self,
+        venue: &str,
+        i: &Intencao,
+        reserva: &NovaReserva,
+        decidir: impl FnOnce(&ExposicaoReservada) -> Result<(), E>,
+    ) -> Res<Result<(), E>> {
+        self.inserir(venue, i, Some(reserva), true, Some(decidir))
+    }
+
+    /// O que está reservado agora (fora de transação; para relatório e testes).
+    pub fn exposicao_reservada(
+        &self,
+        venue: &str,
+        ambiente: Ambiente,
+        conta: &str,
+        ativo: &str,
+    ) -> Res<ExposicaoReservada> {
+        exposicao_reservada(&self.conn, venue, ambiente, conta, ativo)
+    }
+
+    fn inserir<E>(
         &mut self,
         venue: &str,
         i: &Intencao,
         reserva: Option<&NovaReserva>,
         exigir_simbolo_livre: bool,
-    ) -> Res<()> {
+        decidir: Option<impl FnOnce(&ExposicaoReservada) -> Result<(), E>>,
+    ) -> Res<Result<(), E>> {
         if venue.trim().is_empty() {
             return Err(ErroArmazenamento::Invalida("venue vazio"));
         }
@@ -297,6 +360,26 @@ impl Banco {
             )?
         {
             return Err(ErroArmazenamento::SimboloBloqueado(i.simbolo().to_string()));
+        }
+        if let Some(decidir) = decidir {
+            let r = reserva.ok_or(ErroArmazenamento::Invalida(
+                "entrada avaliada exige reserva",
+            ))?;
+            let existe: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM intencoes WHERE decision_id = ?1)",
+                [i.decision_id().como_str()],
+                |r| r.get(0),
+            )?;
+            if existe {
+                return Err(ErroArmazenamento::Duplicada(format!(
+                    "intenção {}",
+                    i.decision_id().como_str()
+                )));
+            }
+            let exposicao = exposicao_reservada(&tx, venue, i.ambiente(), i.conta(), &r.ativo)?;
+            if let Err(recusa) = decidir(&exposicao) {
+                return Ok(Err(recusa));
+            }
         }
         tx.execute(
             "INSERT INTO intencoes (decision_id, venue, ambiente, conta, mercado, simbolo, lado,
@@ -349,7 +432,7 @@ impl Banco {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(Ok(()))
     }
 
     pub fn intencao(&self, d: &DecisionId) -> Res<Option<IntencaoGravada>> {
@@ -724,6 +807,7 @@ impl Banco {
         if f.comissao > Decimal::ZERO {
             lancar(&f.ativo_comissao, "taxa", -f.comissao)?;
         }
+        converter_reserva(&tx, f, &agora)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1134,8 +1218,188 @@ fn mudar_estado(
                 "estado mudou durante a transação",
             ));
         }
+        if para.e_terminal() {
+            encerrar_reserva(conn, id, para, em)?;
+        }
     }
     Ok((id, t))
+}
+
+/// Para chamadas sem decisão de risco (o tipo da closure que nunca roda).
+type DecisaoNenhuma = fn(&ExposicaoReservada) -> Result<(), std::convert::Infallible>;
+const SEM_DECISAO: Option<DecisaoNenhuma> = None;
+
+fn sem_recusa(r: Result<(), std::convert::Infallible>) {
+    match r {
+        Ok(()) => {}
+        Err(nunca) => match nunca {},
+    }
+}
+
+fn estouro() -> ErroArmazenamento {
+    ErroArmazenamento::Corrompido("soma de reservas fora do alcance do Decimal".into())
+}
+
+fn exposicao_reservada(
+    conn: &Connection,
+    venue: &str,
+    ambiente: Ambiente,
+    conta: &str,
+    ativo: &str,
+) -> Res<ExposicaoReservada> {
+    let mut st = conn.prepare(
+        "SELECT ativo, valor, liberado, convertido FROM reservas
+         WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND estado = 'ATIVA'",
+    )?;
+    let linhas = st.query_map(params![venue, texto::ambiente(ambiente), conta], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut e = ExposicaoReservada {
+        reservado: Decimal::ZERO,
+        reservas_ativas: 0,
+    };
+    for l in linhas {
+        let (a, valor, liberado, convertido) = l?;
+        e.reservas_ativas = e.reservas_ativas.saturating_add(1);
+        if a == ativo {
+            let restante = texto::ler_decimal(&valor)?
+                - texto::ler_decimal(&liberado)?
+                - texto::ler_decimal(&convertido)?;
+            e.reservado = e.reservado.checked_add(restante).ok_or_else(estouro)?;
+        }
+    }
+    Ok(e)
+}
+
+/// Depois de um fill novo: converte a parte da reserva proporcional ao executado da ordem
+/// (soma dos fills gravados com o mesmo client id), sem passar do valor. Reserva já encerrada
+/// não muda (o fill e os lançamentos continuam gravados): o `SELECT` só pega a `ATIVA`, na
+/// mesma transação do `UPDATE`, e o gatilho `reservas_encerradas_imutaveis` é a defesa.
+fn converter_reserva(conn: &Connection, f: &Fill, agora: &str) -> Res<()> {
+    let amb = texto::ambiente(f.ambiente);
+    let merc = texto::mercado(f.mercado);
+    let simbolo = f.simbolo.to_string();
+    let alvo: Option<(i64, String, String, String)> = conn
+        .query_row(
+            "SELECT r.id, r.valor, r.convertido, i.qtd
+             FROM reservas r JOIN intencoes i ON i.id = r.intencao_id
+             WHERE i.venue = ?1 AND i.ambiente = ?2 AND i.conta = ?3 AND i.mercado = ?4
+               AND i.simbolo = ?5 AND i.tipo_id_externo = ?6 AND i.id_externo = ?7
+               AND r.estado = 'ATIVA'",
+            params![
+                f.venue,
+                amb,
+                f.conta,
+                merc,
+                simbolo,
+                TIPO_CLIENT_ORDER_ID,
+                f.client_order_id.como_str()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    // `liberado` só muda no encerramento, que tira a reserva de `ATIVA`: aqui é sempre 0, e o
+    // teto da conversão é o próprio valor (executado limitado à quantidade da intenção).
+    let Some((id, valor, convertido, qtd)) = alvo else {
+        return Ok(());
+    };
+    let (valor, convertido, qtd) = (
+        texto::ler_decimal(&valor)?,
+        texto::ler_decimal(&convertido)?,
+        texto::ler_decimal(&qtd)?,
+    );
+    if qtd <= Decimal::ZERO {
+        return Err(ErroArmazenamento::Corrompido(format!(
+            "intenção com quantidade {qtd}"
+        )));
+    }
+    let mut st = conn.prepare(
+        "SELECT qtd FROM fills WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3
+         AND mercado = ?4 AND simbolo = ?5 AND id_externo = ?6",
+    )?;
+    let linhas = st.query_map(
+        params![
+            f.venue,
+            amb,
+            f.conta,
+            merc,
+            simbolo,
+            f.client_order_id.como_str()
+        ],
+        |r| r.get::<_, String>(0),
+    )?;
+    let mut executado = Decimal::ZERO;
+    for l in linhas {
+        executado = executado
+            .checked_add(texto::ler_decimal(&l?)?)
+            .ok_or_else(estouro)?;
+    }
+    let proporcional = valor
+        .checked_mul(executado.min(qtd))
+        .and_then(|x| x.checked_div(qtd))
+        .ok_or_else(estouro)?;
+    if proporcional > convertido {
+        conn.execute(
+            "UPDATE reservas SET convertido = ?1, atualizada_em = ?2 WHERE id = ?3",
+            params![proporcional.to_string(), agora, id],
+        )?;
+    }
+    Ok(())
+}
+
+/// No desfecho da intenção: `PREENCHIDA` converte o restante; `REJEITADA`, `CANCELADA` e
+/// `EXPIRADA` liberam o que não foi convertido. Roda na transação da mudança de estado.
+fn encerrar_reserva(
+    conn: &Connection,
+    intencao_id: i64,
+    para: EstadoOrdem,
+    em: DateTime<Utc>,
+) -> Res<()> {
+    let r: Option<(i64, String, String, String)> = conn
+        .query_row(
+            "SELECT id, valor, liberado, convertido FROM reservas
+             WHERE intencao_id = ?1 AND estado = 'ATIVA'",
+            [intencao_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((id, valor, liberado, convertido)) = r else {
+        return Ok(());
+    };
+    let (valor, liberado, convertido) = (
+        texto::ler_decimal(&valor)?,
+        texto::ler_decimal(&liberado)?,
+        texto::ler_decimal(&convertido)?,
+    );
+    let (liberado, convertido) = match para {
+        EstadoOrdem::Preenchida => (liberado, valor - liberado),
+        EstadoOrdem::Rejeitada | EstadoOrdem::Cancelada | EstadoOrdem::Expirada => {
+            (valor - convertido, convertido)
+        }
+        _ => return Ok(()),
+    };
+    let estado = if convertido > Decimal::ZERO {
+        "CONVERTIDA"
+    } else {
+        "LIBERADA"
+    };
+    conn.execute(
+        "UPDATE reservas SET liberado = ?1, convertido = ?2, estado = ?3, atualizada_em = ?4
+         WHERE id = ?5",
+        params![
+            liberado.to_string(),
+            convertido.to_string(),
+            estado,
+            texto::instante(em),
+            id
+        ],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

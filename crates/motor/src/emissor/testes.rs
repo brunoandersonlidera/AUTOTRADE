@@ -352,6 +352,9 @@ fn rejeicao_por_filtro_nao_reenvia() {
     ));
     assert_eq!(estado(&b), EstadoOrdem::Rejeitada);
     assert_eq!(b.ordem(&did()).unwrap(), None);
+    // SPEC-003, aceite 3: reserva liberada (R5.D2)
+    let r = b.reserva(&did()).unwrap().unwrap();
+    assert_eq!((r.liberado, r.estado.as_str()), (d("500"), "LIBERADA"));
     for s in 1..4 {
         emitir(&mut b, &f, "binance", &pedido(), t(s)).unwrap();
     }

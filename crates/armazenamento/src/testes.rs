@@ -699,7 +699,7 @@ fn operador() -> ComandoOperador {
 }
 
 #[test]
-fn banco_na_versao_1_sobe_para_a_2_sem_perder_dados() {
+fn banco_na_versao_1_sobe_para_a_ultima_sem_perder_dados() {
     let p = Pasta::nova();
     {
         let mut c = Connection::open(p.banco()).unwrap();
@@ -716,7 +716,7 @@ fn banco_na_versao_1_sobe_para_a_2_sem_perder_dados() {
         .unwrap();
     }
     let mut b = Banco::abrir(&p.banco()).unwrap();
-    assert_eq!(b.versao_esquema().unwrap(), 2);
+    assert_eq!(b.versao_esquema().unwrap(), migracoes::ultima_versao());
     assert_eq!(estado(&b, "d1"), EstadoOrdem::Incerta);
     b.registrar_consulta(&did("d1"), ResultadoConsulta::NaoEncontrada, "", t(5))
         .unwrap();
@@ -921,4 +921,364 @@ fn entrada_bloqueada_por_intencao_pendente_r16() {
     assert!(!bloq(&b));
     b.inserir_entrada("binance", &intencao("d2", "c2"), None)
         .unwrap();
+}
+
+// --- reservas (R5.D2) ------------------------------------------------------------------------
+
+/// Entrada de 2 BTC com reserva de 20 USDT (o exemplo da R9 da SPEC-003).
+fn entrada_de_2(b: &mut Banco, dd: &str, cid: &str) {
+    let mut n = nova(dd, cid);
+    n.qtd = d("2");
+    b.inserir_entrada("binance", &Intencao::nova(n).unwrap(), Some(&reserva("20")))
+        .unwrap();
+}
+
+fn fill_de(cid: &str, id_negocio: &str, qtd: &str) -> Fill {
+    Fill {
+        client_order_id: ClientOrderId::novo(cid).unwrap(),
+        ..fill(id_negocio, LadoOrdem::Compra, qtd, "10")
+    }
+}
+
+fn aberta(b: &mut Banco, dd: &str) {
+    b.iniciar_envio(&did(dd), t(1)).unwrap();
+    b.transicionar(&did(dd), EstadoOrdem::Aberta, t(2)).unwrap();
+}
+
+fn res(b: &Banco, dd: &str) -> Reserva {
+    b.reserva(&did(dd)).unwrap().unwrap()
+}
+
+fn reservado(b: &Banco) -> ExposicaoReservada {
+    b.exposicao_reservada("binance", Ambiente::Demo, "principal", "USDT")
+        .unwrap()
+}
+
+fn reserva_esperada(liberado: &str, convertido: &str, estado: &str) -> Reserva {
+    Reserva {
+        ativo: "USDT".into(),
+        valor: d("20"),
+        liberado: d(liberado),
+        convertido: d(convertido),
+        estado: estado.into(),
+    }
+}
+
+#[test]
+fn rejeicao_libera_a_reserva_inteira() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    assert_eq!(reservado(&b).reservado, d("20"));
+    b.iniciar_envio(&did("d1"), t(1)).unwrap();
+    b.transicionar(&did("d1"), EstadoOrdem::Rejeitada, t(2))
+        .unwrap();
+    assert_eq!(res(&b, "d1"), reserva_esperada("20", "0", "LIBERADA"));
+    assert_eq!(res(&b, "d1").restante(), Decimal::ZERO);
+    assert_eq!(
+        reservado(&b),
+        ExposicaoReservada {
+            reservado: Decimal::ZERO,
+            reservas_ativas: 0
+        }
+    );
+}
+
+#[test]
+fn cancelamento_parcial_libera_so_o_restante_r9() {
+    // reserva 20, fill de 0,5 de 2 a 10 → converte 5 e libera 15
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    aberta(&mut b, "d1");
+    assert!(b.registrar_fill(&fill_de("c1", "n1", "0.5")).unwrap());
+    assert_eq!(res(&b, "d1"), reserva_esperada("0", "5", "ATIVA"));
+    assert_eq!(
+        reservado(&b).reservado,
+        d("15"),
+        "o convertido sai do orçamento"
+    );
+    b.transicionar(&did("d1"), EstadoOrdem::Parcial, t(3))
+        .unwrap();
+    b.transicionar(&did("d1"), EstadoOrdem::Cancelada, t(4))
+        .unwrap();
+    assert_eq!(res(&b, "d1"), reserva_esperada("15", "5", "CONVERTIDA"));
+    assert_eq!(reservado(&b).reservas_ativas, 0);
+}
+
+#[test]
+fn fills_convertem_aos_poucos_e_preenchida_converte_tudo() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    aberta(&mut b, "d1");
+    b.registrar_fill(&fill_de("c1", "n1", "1.2")).unwrap();
+    assert_eq!(res(&b, "d1").convertido, d("12"));
+    // o mesmo negócio de novo não converte duas vezes
+    assert!(!b.registrar_fill(&fill_de("c1", "n1", "1.2")).unwrap());
+    assert_eq!(res(&b, "d1").convertido, d("12"));
+    b.registrar_fill(&fill_de("c1", "n2", "0.8")).unwrap();
+    assert_eq!(res(&b, "d1"), reserva_esperada("0", "20", "ATIVA"));
+    b.transicionar(&did("d1"), EstadoOrdem::Preenchida, t(3))
+        .unwrap();
+    assert_eq!(res(&b, "d1"), reserva_esperada("0", "20", "CONVERTIDA"));
+}
+
+#[test]
+fn preenchida_sem_fills_lidos_converte_o_valor() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    aberta(&mut b, "d1");
+    b.transicionar(&did("d1"), EstadoOrdem::Preenchida, t(3))
+        .unwrap();
+    assert_eq!(res(&b, "d1"), reserva_esperada("0", "20", "CONVERTIDA"));
+}
+
+#[test]
+fn fill_acima_da_quantidade_nao_converte_alem_do_valor() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    aberta(&mut b, "d1");
+    b.registrar_fill(&fill_de("c1", "n1", "3")).unwrap();
+    assert_eq!(res(&b, "d1"), reserva_esperada("0", "20", "ATIVA"));
+    assert_eq!(res(&b, "d1").restante(), Decimal::ZERO);
+}
+
+#[test]
+fn fill_de_outra_ordem_ou_conta_nao_converte() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    aberta(&mut b, "d1");
+    b.registrar_fill(&fill_de("c9", "n1", "1")).unwrap();
+    let mut outra_conta = fill_de("c1", "n2", "1");
+    outra_conta.conta = "outra".into();
+    b.registrar_fill(&outra_conta).unwrap();
+    let mut producao = fill_de("c1", "n3", "1");
+    producao.ambiente = Ambiente::Producao;
+    b.registrar_fill(&producao).unwrap();
+    assert_eq!(res(&b, "d1"), reserva_esperada("0", "0", "ATIVA"));
+}
+
+#[test]
+fn expirada_e_cancelada_sem_fill_liberam_tudo() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    entrada_de_2(&mut b, "d2", "c2");
+    b.iniciar_envio(&did("d1"), t(1)).unwrap();
+    b.transicionar(&did("d1"), EstadoOrdem::Expirada, t(2))
+        .unwrap(); // R15: direto de EM_ENVIO
+    aberta(&mut b, "d2");
+    b.transicionar(&did("d2"), EstadoOrdem::Cancelada, t(3))
+        .unwrap();
+    for dd in ["d1", "d2"] {
+        assert_eq!(res(&b, dd), reserva_esperada("20", "0", "LIBERADA"));
+    }
+}
+
+#[test]
+fn estados_intermediarios_nao_mexem_na_reserva() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    b.iniciar_envio(&did("d1"), t(1)).unwrap();
+    for e in [EstadoOrdem::Incerta, EstadoOrdem::EmConciliacao] {
+        b.transicionar(&did("d1"), e, t(2)).unwrap();
+        assert_eq!(res(&b, "d1"), reserva_esperada("0", "0", "ATIVA"));
+    }
+}
+
+#[test]
+fn operador_rejeitando_libera_a_reserva() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    b.iniciar_envio(&did("d1"), t(1)).unwrap();
+    b.transicionar(&did("d1"), EstadoOrdem::Incerta, t(2))
+        .unwrap();
+    b.transicionar(&did("d1"), EstadoOrdem::EmConciliacao, t(3))
+        .unwrap();
+    b.rejeitar_por_operador(&did("d1"), &operador(), t(4))
+        .unwrap();
+    assert_eq!(res(&b, "d1"), reserva_esperada("20", "0", "LIBERADA"));
+}
+
+#[test]
+fn fill_atrasado_depois_do_desfecho_nao_mexe_na_reserva() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    aberta(&mut b, "d1");
+    b.transicionar(&did("d1"), EstadoOrdem::Cancelada, t(3))
+        .unwrap();
+    // o fill é gravado (é fato da corretora), a reserva encerrada fica como estava
+    assert!(b.registrar_fill(&fill_de("c1", "n1", "1")).unwrap());
+    assert_eq!(res(&b, "d1"), reserva_esperada("20", "0", "LIBERADA"));
+}
+
+#[test]
+fn gatilhos_protegem_a_reserva() {
+    let p = Pasta::nova();
+    let mut b = Banco::abrir(&p.banco()).unwrap();
+    entrada_de_2(&mut b, "d1", "c1");
+    entrada_de_2(&mut b, "d2", "c2");
+    b.iniciar_envio(&did("d2"), t(1)).unwrap();
+    b.transicionar(&did("d2"), EstadoOrdem::Rejeitada, t(2))
+        .unwrap();
+    drop(b);
+    let c = Connection::open(p.banco()).unwrap();
+    let falha = |sql: &str| {
+        let e = c.execute(sql, []).unwrap_err().to_string();
+        assert!(e.contains("reserva"), "{sql}: {e}");
+    };
+    falha("UPDATE reservas SET valor = '999' WHERE id = 1");
+    falha("UPDATE reservas SET ativo = 'BTC' WHERE id = 1");
+    falha("UPDATE reservas SET conta = 'outra' WHERE id = 1");
+    falha("UPDATE reservas SET estado = 'ATIVA', liberado = '0' WHERE id = 2");
+    falha("UPDATE reservas SET convertido = '1' WHERE id = 2");
+    falha("DELETE FROM reservas WHERE id = 1");
+    // a ativa ainda pode converter e liberar
+    c.execute("UPDATE reservas SET convertido = '1' WHERE id = 1", [])
+        .unwrap();
+}
+
+#[test]
+fn entrada_avaliada_ve_o_reservado_e_recusa_sem_gravar() {
+    // A conta da R5.D1 (reservado + pedido ≤ orçamento) feita dentro da transação.
+    fn cabe_em_100(e: &ExposicaoReservada) -> Result<(), String> {
+        if e.reservado + d("60") <= d("100") {
+            Ok(())
+        } else {
+            Err(format!("{} + 60 > 100", e.reservado))
+        }
+    }
+    let mut b = Banco::em_memoria().unwrap();
+    let r60 = reserva("60");
+    assert_eq!(
+        b.inserir_entrada_avaliada("binance", &intencao("d1", "c1"), &r60, cabe_em_100)
+            .unwrap(),
+        Ok(())
+    );
+    let mut visto = None;
+    let segunda = b
+        .inserir_entrada_avaliada("binance", &intencao("d2", "c2"), &r60, |e| {
+            visto = Some(e.clone());
+            cabe_em_100(e)
+        })
+        .unwrap();
+    assert_eq!(segunda, Err("60 + 60 > 100".to_owned()));
+    assert_eq!(
+        visto,
+        Some(ExposicaoReservada {
+            reservado: d("60"),
+            reservas_ativas: 1
+        })
+    );
+    assert_eq!(b.intencao(&did("d2")).unwrap(), None, "nada gravado");
+    assert_eq!(b.reserva(&did("d2")).unwrap(), None);
+    // a primeira é rejeitada, libera, e a segunda cabe
+    b.iniciar_envio(&did("d1"), t(1)).unwrap();
+    b.transicionar(&did("d1"), EstadoOrdem::Rejeitada, t(2))
+        .unwrap();
+    assert_eq!(
+        b.inserir_entrada_avaliada("binance", &intencao("d2", "c2"), &r60, cabe_em_100)
+            .unwrap(),
+        Ok(())
+    );
+    assert_eq!(reservado(&b).reservado, d("60"));
+}
+
+#[test]
+fn entrada_avaliada_retomada_e_duplicada_sem_decidir() {
+    let mut b = Banco::em_memoria().unwrap();
+    let r = reserva("60");
+    b.inserir_entrada_avaliada("binance", &intencao("d1", "c1"), &r, |_| Ok::<(), ()>(()))
+        .unwrap()
+        .unwrap();
+    let mut chamada = false;
+    let e = b
+        .inserir_entrada_avaliada("binance", &intencao("d1", "c1"), &r, |_| {
+            chamada = true;
+            Err(())
+        })
+        .unwrap_err();
+    assert!(matches!(e, ErroArmazenamento::Duplicada(_)), "{e}");
+    assert!(!chamada, "a própria reserva não pode recusar a retomada");
+}
+
+#[test]
+fn entrada_avaliada_confere_r16_antes_de_decidir() {
+    let mut b = Banco::em_memoria().unwrap();
+    b.inserir_entrada("binance", &intencao("d1", "c1"), Some(&reserva("10")))
+        .unwrap();
+    b.iniciar_envio(&did("d1"), t(1)).unwrap();
+    let mut chamada = false;
+    let e = b
+        .inserir_entrada_avaliada("binance", &intencao("d2", "c2"), &reserva("10"), |_| {
+            chamada = true;
+            Ok::<(), ()>(())
+        })
+        .unwrap_err();
+    assert!(matches!(e, ErroArmazenamento::SimboloBloqueado(_)), "{e}");
+    assert!(!chamada);
+    assert_eq!(b.intencao(&did("d2")).unwrap(), None);
+}
+
+#[test]
+fn exposicao_separa_venue_ambiente_conta_e_ativo() {
+    let mut b = Banco::em_memoria().unwrap();
+    b.inserir_intencao("binance", &intencao("d1", "c1"), Some(&reserva("10")))
+        .unwrap();
+    let mut n = nova("d2", "c2");
+    n.conta = "outra".into();
+    b.inserir_intencao(
+        "binance",
+        &Intencao::nova(n).unwrap(),
+        Some(&reserva("100")),
+    )
+    .unwrap();
+    let mut n = nova("d3", "c3");
+    n.ambiente = Ambiente::Producao;
+    b.inserir_intencao(
+        "binance",
+        &Intencao::nova(n).unwrap(),
+        Some(&reserva("100")),
+    )
+    .unwrap();
+    b.inserir_intencao("outra-venue", &intencao("d4", "c4"), Some(&reserva("100")))
+        .unwrap();
+    let btc_reserva = NovaReserva {
+        ativo: "BTC".into(),
+        valor: d("1"),
+    };
+    b.inserir_intencao("binance", &intencao("d5", "c5"), Some(&btc_reserva))
+        .unwrap();
+    assert_eq!(
+        reservado(&b),
+        ExposicaoReservada {
+            reservado: d("10"),
+            reservas_ativas: 2
+        }
+    );
+}
+
+#[test]
+fn banco_na_versao_2_sobe_para_a_3_com_reserva_ativa() {
+    let p = Pasta::nova();
+    {
+        let mut c = Connection::open(p.banco()).unwrap();
+        assert_eq!(migracoes::migrar_ate(&mut c, 2).unwrap(), 2);
+        c.execute_batch(
+            "INSERT INTO intencoes (decision_id, venue, ambiente, conta, mercado, simbolo, lado,
+                 tipo, disparo, qtd, reduzir_apenas, versao_politica, tipo_id_externo, id_externo,
+                 estado, criada_em, atualizada_em)
+             VALUES ('d1', 'binance', 'demo', 'principal', 'spot', 'BTC/USDT', 'compra',
+                 'mercado', NULL, '2', 0, 'risco-v1', 'client_order_id', 'c1',
+                 'INCERTA', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO reservas (intencao_id, venue, ambiente, conta, ativo, valor, estado,
+                 criada_em, atualizada_em)
+             VALUES (1, 'binance', 'demo', 'principal', 'USDT', '20', 'ATIVA',
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+    let mut b = Banco::abrir(&p.banco()).unwrap();
+    assert_eq!(b.versao_esquema().unwrap(), 3);
+    assert_eq!(reservado(&b).reservado, d("20"));
+    b.transicionar(&did("d1"), EstadoOrdem::Cancelada, t(5))
+        .unwrap();
+    assert_eq!(res(&b, "d1"), reserva_esperada("20", "0", "LIBERADA"));
 }

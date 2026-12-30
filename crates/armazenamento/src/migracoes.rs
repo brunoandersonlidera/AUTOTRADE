@@ -192,8 +192,27 @@ WHEN OLD.estado = 'EM_CONCILIACAO' AND NEW.estado = 'REJEITADA'
 BEGIN SELECT RAISE(ABORT, 'EM_CONCILIACAO → REJEITADA exige comando do operador'); END;
 ";
 
+/// R5.D2: a reserva muda só enquanto `ATIVA` (conversão por fill, encerramento no desfecho);
+/// valor e chaves nunca mudam, a encerrada não muda mais e nenhuma é apagada.
+const V3: &str = "
+CREATE TRIGGER reservas_chaves_imutaveis
+BEFORE UPDATE OF intencao_id, venue, ambiente, conta, ativo, valor, criada_em ON reservas
+WHEN NEW.intencao_id IS NOT OLD.intencao_id OR NEW.venue IS NOT OLD.venue
+     OR NEW.ambiente IS NOT OLD.ambiente OR NEW.conta IS NOT OLD.conta
+     OR NEW.ativo IS NOT OLD.ativo OR NEW.valor IS NOT OLD.valor
+     OR NEW.criada_em IS NOT OLD.criada_em
+BEGIN SELECT RAISE(ABORT, 'valor e chaves da reserva são imutáveis'); END;
+
+CREATE TRIGGER reservas_encerradas_imutaveis BEFORE UPDATE ON reservas
+WHEN OLD.estado <> 'ATIVA'
+BEGIN SELECT RAISE(ABORT, 'reserva encerrada não muda'); END;
+
+CREATE TRIGGER reservas_nao_apaga BEFORE DELETE ON reservas
+BEGIN SELECT RAISE(ABORT, 'reservas não são apagadas'); END;
+";
+
 /// Migrações em ordem; versões começam em 1 e crescem de 1 em 1.
-pub(crate) const MIGRACOES: &[(i64, &str)] = &[(1, V1), (2, V2)];
+pub(crate) const MIGRACOES: &[(i64, &str)] = &[(1, V1), (2, V2), (3, V3)];
 
 pub(crate) fn ultima_versao() -> i64 {
     MIGRACOES.last().map_or(0, |(v, _)| *v)

@@ -85,6 +85,20 @@ fn pedido() -> PedidoEmissao {
     pedido_de(decisao(10, LadoOrdem::Compra, Finalidade::Entrada))
 }
 
+/// A entrada de 0,01 BTC com reserva de 500 USDT.
+fn com_reserva(mut p: PedidoEmissao) -> PedidoEmissao {
+    p.reserva = Some(autotrade_armazenamento::NovaReserva {
+        ativo: "USDT".into(),
+        valor: d("500"),
+    });
+    p
+}
+
+fn reserva(b: &Banco, d: &DecisionId) -> (Decimal, Decimal, String) {
+    let r = b.reserva(d).unwrap().unwrap();
+    (r.liberado, r.convertido, r.estado)
+}
+
 fn did() -> DecisionId {
     decision_id(&pedido().decisao).unwrap()
 }
@@ -165,8 +179,10 @@ fn aceite_timeout_reinicio_uma_chamada_uma_posicao() {
     f.programar(Comportamento::AceitarETimeout);
     {
         let mut b = Banco::abrir(&p.banco()).unwrap();
-        let r = emitir(&mut b, &f, "binance", &pedido(), t(0)).unwrap();
+        let r = emitir(&mut b, &f, "binance", &com_reserva(pedido()), t(0)).unwrap();
         assert!(matches!(r, ResultadoEmissao::Incerta { .. }));
+        // R5.D2: a reserva fica ativa enquanto o desfecho é desconhecido
+        assert_eq!(reserva(&b, &did()).2, "ATIVA");
     }
     // Reinício: o reconciliador roda antes de qualquer emissão.
     let mut b = Banco::abrir(&p.banco()).unwrap();
@@ -198,6 +214,11 @@ fn aceite_timeout_reinicio_uma_chamada_uma_posicao() {
 
     assert_eq!(f.chamadas(Metodo::CriarOrdem), 1);
     assert_eq!(f.ordens().len(), 1);
+    assert_eq!(
+        reserva(&b, &did()),
+        (d("0"), d("500"), "CONVERTIDA".to_owned()),
+        "preenchida pela reconciliação: a reserva vira posição"
+    );
     // 1 posição: uma intenção de entrada preenchida, um fill, saldo da base = quantidade.
     assert_eq!(
         b.intencoes_nos_estados(&[EstadoOrdem::Preenchida])
@@ -420,6 +441,33 @@ fn cancelada_na_corretora_vai_direto_r15() {
     // R15: direto de INCERTA, sem passar por EM_CONCILIACAO.
     assert_eq!(rel.itens[0].caminho, vec![EstadoOrdem::Cancelada]);
     assert_eq!(rel.fills_novos, 0);
+}
+
+#[test]
+fn parcial_e_expirada_achada_converte_e_libera_o_resto() {
+    // R9 de ponta a ponta: ordem a mercado com 0,004 de 0,01 executado e o resto expirado
+    // (mercado sem liquidez), com a resposta perdida. Reserva 500 → converte 200 e libera 300,
+    // na reconciliação.
+    let mut b = Banco::em_memoria().unwrap();
+    let f = falsa();
+    f.programar(Comportamento::AceitarParcialETimeout { qtd: d("0.004") });
+    emitir(&mut b, &f, "binance", &com_reserva(pedido()), t(0)).unwrap();
+    let cid = client_order_id(&did()).unwrap();
+    f.forcar_estado(&btc(), &cid, EstadoRemoto::Expirada)
+        .unwrap();
+    let rel = ciclo(&mut b, &f, 60);
+    assert_eq!(rel.itens[0].caminho, vec![EstadoOrdem::Expirada]);
+    assert_eq!(rel.fills_novos, 1);
+    assert_eq!(
+        reserva(&b, &did()),
+        (d("300"), d("200"), "CONVERTIDA".to_owned())
+    );
+    assert_eq!(
+        b.exposicao_reservada("binance", Ambiente::Demo, "principal", "USDT")
+            .unwrap()
+            .reservado,
+        Decimal::ZERO
+    );
 }
 
 #[test]
@@ -715,7 +763,7 @@ fn expirada_no_envio_vai_direto_sem_bloquear() {
     let f = falsa();
     f.programar(Comportamento::AceitarExpirada);
     assert_eq!(
-        emitir(&mut b, &f, "binance", &pedido(), t(0)).unwrap(),
+        emitir(&mut b, &f, "binance", &com_reserva(pedido()), t(0)).unwrap(),
         ResultadoEmissao::Aceita {
             decision_id: did(),
             estado: EstadoOrdem::Expirada,
@@ -723,6 +771,10 @@ fn expirada_no_envio_vai_direto_sem_bloquear() {
         }
     );
     assert_eq!(estado(&b, &did()), EstadoOrdem::Expirada);
+    assert_eq!(
+        reserva(&b, &did()),
+        (d("500"), d("0"), "LIBERADA".to_owned())
+    );
     assert!(b.consultas(&did()).unwrap().is_empty());
     assert!(
         !b.simbolo_bloqueado(

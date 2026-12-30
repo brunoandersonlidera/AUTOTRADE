@@ -36,6 +36,8 @@ pub enum Comportamento {
     AceitarETimeout,
     /// Aceita com execução parcial de `qtd` (menor que a do pedido); a ordem fica `PARCIAL`.
     AceitarParcial { qtd: Decimal },
+    /// Como `AceitarParcial`, mas a resposta se perde (`ResultadoDesconhecido`).
+    AceitarParcialETimeout { qtd: Decimal },
     /// Aceita e responde a ordem já `EXPIRED`, sem execução (ex.: mercado sem liquidez).
     AceitarExpirada,
     /// Recusa por filtro (código -1013); nada é registrado.
@@ -408,6 +410,15 @@ impl Exchange for ExchangeFalsa {
                     return Err(Estado::rejeitada(COD_FILTRO, "Filter failure: LOT_SIZE"));
                 }
                 e.registrar(p, Some(qtd))
+            }
+            Comportamento::AceitarParcialETimeout { qtd } => {
+                if qtd <= Decimal::ZERO || qtd >= p.qtd {
+                    return Err(Estado::rejeitada(COD_FILTRO, "Filter failure: LOT_SIZE"));
+                }
+                let _ = e.registrar(p, Some(qtd));
+                Err(ErroEnvio::ResultadoDesconhecido(
+                    "timeout lendo a resposta".to_owned(),
+                ))
             }
             Comportamento::RejeitarPorFiltro => {
                 Err(Estado::rejeitada(COD_FILTRO, "Filter failure: LOT_SIZE"))
