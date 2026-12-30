@@ -16,7 +16,7 @@ nasce em Rust. Arquitetura: [SPEC-005](../specs/SPEC-005-arquitetura-rust.md) e
 | R5 | Risco e reserva transacional | **A** | **APROVADO** | R5.D1, R5.D3 APROVADO · R5.D2/R5.D4 AJUSTAR → R5.D5 APROVADO |
 | R6 | Adaptador Binance Spot (sem rede nos testes) | **A** | **APROVADO** | R6.D1, R6.D2, R6.D3 APROVADO (pendência p/ R7: stream de dados do usuário antes do REST) |
 | R7 | Motor ao vivo: paper, fills, conciliação, CLI `paper`/`real` | **A** / D | **APROVADO** | R7.D1, R7.D2, R7.D4 APROVADO · R7.D3 AJUSTAR → R7.D5 APROVADO · decisão do stop recusado e valor do orçamento: **com o dono** |
-| R7b | Leitura contínua de ordens e fills, liberação por venda manual, alerta de negócio repetido | **A** | **EM ANDAMENTO** (D1 aprovado; D2 a seguir; pré-requisito do modo produção; não bloqueia paper e demo) | R7b.D1 APROVADO · D2 = `operador liberar` + alerta de ordem manual aberta + testes de ambiente/mercado (ver revisão R7b.D1) · stream fora da R7b |
+| R7b | Leitura contínua de ordens e fills, liberação por venda manual, alerta de negócio repetido | **A** | **EM REVISÃO** (pré-requisito do modo produção; não bloqueia paper e demo) | R7b.D1 APROVADO · R7b.D2 EM REVISÃO ([entrega](entregas/R7b.D2.md)): `operador liberar` + alerta de ordem manual aberta + testes de ambiente/mercado · stream fora da R7b |
 | R8 | Futuros USDⓈ-M | — | aguardando R7b | — |
 | R9 | Fechamento e documentação | — | aguardando R8 | — |
 | W0–W6 | Web3: leitura, operação on-chain e transferências (SPEC-006, proposta) | — | aguardando R7; uso decidido, falta confirmar redes e regras de transferência | — |
