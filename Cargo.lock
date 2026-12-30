@@ -34,6 +34,12 @@ version = "0.1.0"
 [[package]]
 name = "autotrade-backtest"
 version = "0.1.0"
+dependencies = [
+ "autotrade-dominio",
+ "autotrade-estrategia",
+ "autotrade-risco",
+ "thiserror",
+]
 
 [[package]]
 name = "autotrade-binance"
@@ -83,6 +89,9 @@ version = "0.1.0"
 [[package]]
 name = "autotrade-risco"
 version = "0.1.0"
+dependencies = [
+ "autotrade-dominio",
+]
 
 [[package]]
 name = "bit-set"
