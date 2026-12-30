@@ -141,16 +141,26 @@ fn demo_e_o_padrao_e_nao_pergunta() {
 #[test]
 fn futuros_ao_vivo_e_recusado_antes_do_banco() {
     let p = pasta("futuros");
-    let cfg = config(&p.0, "mercado = \"futuros\"");
-    for args in [
-        vec!["--config", &cfg, "real"],
-        vec!["--config", &cfg, "paper"],
+    let perfil = "[futuros.risco]\nrisco_por_operacao_pct = 0.5\nstop_loss_pct = 1.5\n\
+                  max_alocacao_por_posicao_pct = 10\nmax_posicoes_abertas = 2\n\
+                  perda_diaria_max_pct = 3\n";
+    // sem [futuros.risco], o perfil recusa (o [risco] do spot não vale); com ele, o motor de
+    // futuros ainda não existe (R8). Nos dois casos, antes de abrir banco.
+    for (trecho, msg) in [
+        ("mercado = \"futuros\"".to_owned(), "[futuros.risco]"),
+        (format!("mercado = \"futuros\"\n{perfil}"), "R8"),
     ] {
-        let o = autotrade(&p.0, &args, true, "");
-        let (_, erro) = texto(&o);
-        assert!(!o.status.success(), "{args:?}");
-        assert!(erro.contains("R8"), "{args:?}: {erro}");
-        assert!(!p.0.join("estado").exists(), "{args:?}");
+        let cfg = config(&p.0, &trecho);
+        for args in [
+            vec!["--config", &cfg, "real"],
+            vec!["--config", &cfg, "paper"],
+        ] {
+            let o = autotrade(&p.0, &args, true, "");
+            let (_, erro) = texto(&o);
+            assert!(!o.status.success(), "{args:?}");
+            assert!(erro.contains(msg), "{args:?}: {erro}");
+            assert!(!p.0.join("estado").exists(), "{args:?}");
+        }
     }
     // A flag da linha de comando também vale.
     let cfg = config(&p.0, "");
@@ -160,7 +170,16 @@ fn futuros_ao_vivo_e_recusado_antes_do_banco() {
         false,
         "",
     );
-    assert!(texto(&o).1.contains("R8"));
+    assert!(texto(&o).1.contains("[futuros.risco]"), "{}", texto(&o).1);
+    let cfg = config(&p.0, perfil);
+    let o = autotrade(
+        &p.0,
+        &["--config", &cfg, "--mercado", "futuros", "paper"],
+        false,
+        "",
+    );
+    assert!(texto(&o).1.contains("R8"), "{}", texto(&o).1);
+    assert!(!p.0.join("estado").exists());
 }
 
 #[test]

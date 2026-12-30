@@ -21,7 +21,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use autotrade_armazenamento::{Banco, ComandoOperador};
 use autotrade_binance::ClienteBinance;
-use autotrade_dominio::config::Config;
+use autotrade_dominio::config::{Config, Perfil};
 use autotrade_dominio::{
     Ambiente, Credenciais, Decimal, DecisionId, EstadoOrdem, Mercado, Simbolo, Utc,
 };
@@ -138,10 +138,14 @@ pub fn abrir_travado(caminho: &Path) -> Result<BancoTravado> {
     })
 }
 
-/// Versão da política: FNV-1a de `[risco]` e `[orcamento]`, para a auditoria distinguir as
-/// aprovações dadas com limites diferentes.
-pub fn versao_politica(cfg: &Config) -> u32 {
-    let texto = format!("{:?}|{:?}", cfg.risco, cfg.orcamento);
+/// Versão da política: FNV-1a do risco e do orçamento do perfil (no spot, `[risco]` e
+/// `[orcamento]`, como antes; em futuros, `[futuros.risco]`, `[futuros.orcamento]` e a
+/// alavancagem), para a auditoria distinguir as aprovações dadas com limites diferentes.
+pub fn versao_politica(p: &Perfil<'_>) -> u32 {
+    let texto = match p.mercado {
+        Mercado::Spot => format!("{:?}|{:?}", p.risco, p.orcamento),
+        Mercado::Futuros => format!("futuros|{:?}|{:?}|{}", p.risco, p.orcamento, p.alavancagem),
+    };
     let mut h: u32 = 0x811c_9dc5;
     for b in texto.bytes() {
         h ^= u32::from(b);
@@ -150,7 +154,8 @@ pub fn versao_politica(cfg: &Config) -> u32 {
     h
 }
 
-/// Configuração do laço para a `venue`. Só spot: futuros ao vivo chegam na R8.
+/// Configuração do laço para a `venue`, com o perfil do mercado (R8.D1). Só spot: o motor de
+/// futuros chega nos próximos deltas da R8 (o perfil de futuros já é conferido).
 pub fn config_robo(
     cfg: &Config,
     venue: &str,
@@ -158,11 +163,15 @@ pub fn config_robo(
     conta: &str,
     pares: Vec<Simbolo>,
 ) -> Result<ConfigRobo> {
-    if cfg.mercado != Mercado::Spot {
-        bail!("mercado futuros ao vivo chega na R8; use mercado = \"spot\" (ou --mercado spot)");
+    let perfil = cfg.perfil_ao_vivo()?;
+    if perfil.mercado != Mercado::Spot {
+        bail!(
+            "o motor de futuros ao vivo ainda não está pronto (R8); use mercado = \"spot\" \
+             (ou --mercado spot)"
+        );
     }
-    let mut limites = LimitesVenue::da_config(&cfg.risco)?;
-    for (ativo, valor) in &cfg.orcamento {
+    let mut limites = LimitesVenue::da_config(perfil.risco)?;
+    for (ativo, valor) in perfil.orcamento {
         limites = limites.com_orcamento(ativo.clone(), *valor)?;
     }
     let r = &cfg.reconciliacao;
@@ -175,8 +184,8 @@ pub fn config_robo(
         moeda_cotacao: cfg.moeda_cotacao.clone(),
         timeframe: cfg.timeframe,
         estrategia: EmaCross::de_config(&cfg.estrategia)?,
-        risco: cfg.risco.clone(),
-        politica: PoliticaRisco::nova(versao_politica(cfg)).com_venue(venue, limites),
+        risco: perfil.risco.clone(),
+        politica: PoliticaRisco::nova(versao_politica(&perfil)).com_venue(venue, limites),
         reconciliacao: ParametrosReconciliacao {
             consultas_inconclusivas: r.consultas_inconclusivas,
             intervalo_entre_consultas: Duration::from_secs(u64::from(
@@ -191,9 +200,14 @@ pub fn config_robo(
 /// Aviso quando não há orçamento para a moeda de cotação: o robô roda, faz saídas e stops, mas
 /// não abre entradas (P2: limite obrigatório faltando bloqueia o aumento de exposição).
 pub fn aviso_orcamento(cfg: &Config) -> Option<String> {
-    (!cfg.orcamento.contains_key(&cfg.moeda_cotacao)).then(|| {
+    let p = cfg.perfil_ao_vivo().ok()?;
+    let secao = match p.mercado {
+        Mercado::Spot => "[orcamento]",
+        Mercado::Futuros => "[futuros.orcamento]",
+    };
+    (!p.orcamento.contains_key(&cfg.moeda_cotacao)).then(|| {
         format!(
-            "AVISO: sem [orcamento] para {}; o robô não abrirá entradas (só saídas e stops). \
+            "AVISO: sem {secao} para {}; o robô não abrirá entradas (só saídas e stops). \
              O valor é decisão do dono.",
             cfg.moeda_cotacao
         )
@@ -823,7 +837,7 @@ mod testes {
         assert_eq!(l.max_posicoes_abertas(), c.risco.max_posicoes_abertas);
         assert_eq!(l.perda_diaria_max_pct(), c.risco.perda_diaria_max_pct);
         assert!(r.politica.limites("paper").is_none());
-        assert_eq!(r.politica.versao(), versao_politica(&c));
+        assert_eq!(r.politica.versao(), vp(&c));
         assert_eq!(r.risco, c.risco);
 
         let c2 = cfg("[reconciliacao]\nprazo_preparada_s = 90");
@@ -838,31 +852,69 @@ mod testes {
         );
     }
 
+    fn vp(c: &Config) -> u32 {
+        versao_politica(&c.perfil_ao_vivo().unwrap())
+    }
+
+    const RISCO_F: &str = "[futuros.risco]\nrisco_por_operacao_pct = 0.5\nstop_loss_pct = 1.5\n\
+        max_alocacao_por_posicao_pct = 10\nmax_posicoes_abertas = 2\nperda_diaria_max_pct = 3\n";
+
+    /// Futuros com perfil: `antes` entra entre `mercado` e o perfil, `depois` no fim.
+    fn fut(antes: &str, depois: &str) -> Config {
+        cfg(&format!("mercado = \"futuros\"\n{antes}{RISCO_F}{depois}"))
+    }
+
     #[test]
     fn futuros_ao_vivo_e_recusado() {
+        // sem perfil próprio: recusado pelo perfil (não usa o [risco] do spot)
         let c = cfg("mercado = \"futuros\"");
+        let e = config_robo(&c, "binance", Ambiente::Demo, "c", vec![]).unwrap_err();
+        assert!(e.to_string().contains("[futuros.risco]"), "{e}");
+        // com perfil: o motor de futuros ainda não existe
+        let c = fut("", "");
         let e = config_robo(&c, "binance", Ambiente::Demo, "c", vec![]).unwrap_err();
         assert!(e.to_string().contains("R8"), "{e}");
     }
 
     #[test]
     fn versao_muda_com_risco_e_orcamento() {
-        let base = versao_politica(&cfg(""));
-        assert_eq!(base, versao_politica(&cfg("")));
-        assert_ne!(base, versao_politica(&cfg("[orcamento]\nUSDT = 200")));
+        let base = vp(&cfg(""));
+        assert_eq!(base, vp(&cfg("")));
+        assert_ne!(base, vp(&cfg("[orcamento]\nUSDT = 200")));
         assert_ne!(
-            versao_politica(&cfg("[orcamento]\nUSDT = 200")),
-            versao_politica(&cfg("[orcamento]\nUSDT = 201"))
+            vp(&cfg("[orcamento]\nUSDT = 200")),
+            vp(&cfg("[orcamento]\nUSDT = 201"))
         );
-        assert_ne!(
-            base,
-            versao_politica(&cfg("[risco]\nmax_posicoes_abertas = 4"))
-        );
+        assert_ne!(base, vp(&cfg("[risco]\nmax_posicoes_abertas = 4")));
         assert_eq!(
             base,
-            versao_politica(&cfg("[reconciliacao]\nespera_em_envio_s = 1")),
+            vp(&cfg("[reconciliacao]\nespera_em_envio_s = 1")),
             "só risco e orçamento"
         );
+        // no spot, o perfil de futuros não entra; em futuros, só ele (e a alavancagem)
+        let so_spot = cfg("[orcamento]\nUSDT = 200");
+        assert_eq!(
+            vp(&so_spot),
+            vp(&cfg(&format!("[orcamento]\nUSDT = 200\n{RISCO_F}")))
+        );
+        let f = vp(&fut("", ""));
+        assert_ne!(f, base);
+        assert_eq!(
+            f,
+            vp(&fut(
+                "[risco]\nstop_loss_pct = 9\n[orcamento]\nUSDT = 7\n",
+                ""
+            ))
+        );
+        assert_ne!(f, vp(&fut("", "[futuros.orcamento]\nUSDT = 5\n")));
+        assert_ne!(
+            f,
+            vp(&cfg(&format!(
+                "mercado = \"futuros\"\n{}",
+                RISCO_F.replace("stop_loss_pct = 1.5", "stop_loss_pct = 2")
+            )))
+        );
+        assert_ne!(f, vp(&fut("[futuros]\nalavancagem = 3\n", "")));
     }
 
     #[test]
@@ -870,6 +922,10 @@ mod testes {
         assert!(aviso_orcamento(&cfg("")).unwrap().contains("USDT"));
         assert!(aviso_orcamento(&cfg("[orcamento]\nBTC = 1")).is_some());
         assert!(aviso_orcamento(&cfg("[orcamento]\nUSDT = 0")).is_none());
+        // futuros: o orçamento do spot não vale
+        let a = aviso_orcamento(&fut("[orcamento]\nUSDT = 100\n", "")).unwrap();
+        assert!(a.contains("[futuros.orcamento]"), "{a}");
+        assert!(aviso_orcamento(&fut("", "[futuros.orcamento]\nUSDT = 50\n")).is_none());
     }
 
     #[test]

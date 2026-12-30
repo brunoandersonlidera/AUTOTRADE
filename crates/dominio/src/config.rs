@@ -159,12 +159,50 @@ impl Default for ConfigRisco {
     }
 }
 
+/// `[futuros.risco]`: todos os campos exigidos (só `take_profit_pct` pode faltar, = sem alvo).
+/// Nada vem do `[risco]` do spot nem dos defaults (R8.D1).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RiscoExplicito {
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    risco_por_operacao_pct: Decimal,
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    stop_loss_pct: Decimal,
+    #[serde(default, deserialize_with = "decimal_toml::opcional")]
+    take_profit_pct: Option<Decimal>,
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    max_alocacao_por_posicao_pct: Decimal,
+    max_posicoes_abertas: u32,
+    #[serde(deserialize_with = "decimal_toml::exigido")]
+    perda_diaria_max_pct: Decimal,
+}
+
+fn risco_explicito<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ConfigRisco>, D::Error> {
+    let r = RiscoExplicito::deserialize(d)?;
+    Ok(Some(ConfigRisco {
+        risco_por_operacao_pct: r.risco_por_operacao_pct,
+        stop_loss_pct: r.stop_loss_pct,
+        take_profit_pct: r.take_profit_pct,
+        max_alocacao_por_posicao_pct: r.max_alocacao_por_posicao_pct,
+        max_posicoes_abertas: r.max_posicoes_abertas,
+        perda_diaria_max_pct: r.perda_diaria_max_pct,
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ConfigFuturos {
     pub alavancagem: u32,
     pub modo_margem: ModoMargem,
     pub stop_na_corretora: bool,
+    /// Perfil de risco de futuros ao vivo (R8): **sem padrão** e sem herdar o `[risco]` do
+    /// spot. Ausente = futuros ao vivo recusado. O backtest segue a referência Python
+    /// (paridade) e usa `[risco]`.
+    #[serde(deserialize_with = "risco_explicito")]
+    pub risco: Option<ConfigRisco>,
+    /// Orçamento de futuros por ativo (margem), separado do `[orcamento]` do spot. Sem padrão.
+    #[serde(deserialize_with = "decimal_toml::mapa")]
+    pub orcamento: BTreeMap<String, Decimal>,
 }
 
 impl Default for ConfigFuturos {
@@ -173,8 +211,21 @@ impl Default for ConfigFuturos {
             alavancagem: 2,
             modo_margem: ModoMargem::Isolated,
             stop_na_corretora: true,
+            risco: None,
+            orcamento: BTreeMap::new(),
         }
     }
+}
+
+/// Parâmetros de risco e orçamento que valem para o mercado ao vivo (R8.D1): o `[risco]` e o
+/// `[orcamento]` no spot; `[futuros.risco]` e `[futuros.orcamento]` em futuros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Perfil<'a> {
+    pub mercado: Mercado,
+    pub risco: &'a ConfigRisco,
+    pub orcamento: &'a BTreeMap<String, Decimal>,
+    /// 1 no spot.
+    pub alavancagem: Decimal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -396,6 +447,63 @@ fn pct_entre(nome: &str, v: Decimal, min_exclusivo: bool, max: Decimal) -> Resul
     }
 }
 
+/// Limites de `[risco]` (ou `[futuros.risco]`, com o prefixo no nome dos campos).
+fn validar_risco(prefixo: &str, r: &ConfigRisco) -> Result<(), ErroDominio> {
+    let cem = Decimal::ONE_HUNDRED;
+    let nome = |campo: &str| format!("{prefixo}{campo}");
+    pct_entre(
+        &nome("risco_por_operacao_pct"),
+        r.risco_por_operacao_pct,
+        true,
+        cem,
+    )?;
+    pct_entre(&nome("stop_loss_pct"), r.stop_loss_pct, true, cem)?;
+    if let Some(tp) = r.take_profit_pct
+        && tp <= Decimal::ZERO
+    {
+        return Err(erro(format!(
+            "{} deve ser maior que zero (omita o campo para não usar alvo)",
+            nome("take_profit_pct")
+        )));
+    }
+    pct_entre(
+        &nome("max_alocacao_por_posicao_pct"),
+        r.max_alocacao_por_posicao_pct,
+        true,
+        cem,
+    )?;
+    pct_entre(
+        &nome("perda_diaria_max_pct"),
+        r.perda_diaria_max_pct,
+        true,
+        cem,
+    )?;
+    if r.max_posicoes_abertas == 0 {
+        return Err(erro(format!(
+            "{} deve ser pelo menos 1",
+            nome("max_posicoes_abertas")
+        )));
+    }
+    Ok(())
+}
+
+/// Ativos em maiúsculas ou dígitos e valores ≥ 0.
+fn validar_orcamento(secao: &str, m: &BTreeMap<String, Decimal>) -> Result<(), ErroDominio> {
+    for (ativo, valor) in m {
+        let ok = !ativo.is_empty()
+            && ativo
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        if !ok {
+            return Err(erro(format!("{secao}: ativo inválido {ativo:?}")));
+        }
+        if *valor < Decimal::ZERO {
+            return Err(erro(format!("{secao} de {ativo} negativo: {valor}")));
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     /// Lê e valida o texto TOML. Em erro de sintaxe/tipo, a mensagem traz só a linha e o
     /// motivo, nunca o conteúdo da linha.
@@ -434,30 +542,9 @@ impl Config {
             return Err(erro("períodos de EMA devem ser maiores que zero"));
         }
         let cem = Decimal::ONE_HUNDRED;
-        let r = &self.risco;
-        pct_entre(
-            "risco_por_operacao_pct",
-            r.risco_por_operacao_pct,
-            true,
-            cem,
-        )?;
-        pct_entre("stop_loss_pct", r.stop_loss_pct, true, cem)?;
-        if let Some(tp) = r.take_profit_pct
-            && tp <= Decimal::ZERO
-        {
-            return Err(erro(
-                "take_profit_pct deve ser maior que zero (omita o campo para não usar alvo)",
-            ));
-        }
-        pct_entre(
-            "max_alocacao_por_posicao_pct",
-            r.max_alocacao_por_posicao_pct,
-            true,
-            cem,
-        )?;
-        pct_entre("perda_diaria_max_pct", r.perda_diaria_max_pct, true, cem)?;
-        if r.max_posicoes_abertas == 0 {
-            return Err(erro("max_posicoes_abertas deve ser pelo menos 1"));
+        validar_risco("", &self.risco)?;
+        if let Some(r) = &self.futuros.risco {
+            validar_risco("futuros.risco.", r)?;
         }
         let c = &self.custos;
         pct_entre("taxa_spot_pct", c.taxa_spot_pct, false, cem)?;
@@ -488,18 +575,8 @@ impl Config {
         Simbolo::novo("X", &self.moeda_cotacao)
             .map_err(|_| erro(format!("moeda_cotacao inválida: {:?}", self.moeda_cotacao)))?;
         self.binance.validar()?;
-        for (ativo, valor) in &self.orcamento {
-            let ok = !ativo.is_empty()
-                && ativo
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
-            if !ok {
-                return Err(erro(format!("orcamento: ativo inválido {ativo:?}")));
-            }
-            if *valor < Decimal::ZERO {
-                return Err(erro(format!("orcamento de {ativo} negativo: {valor}")));
-            }
-        }
+        validar_orcamento("orcamento", &self.orcamento)?;
+        validar_orcamento("futuros.orcamento", &self.futuros.orcamento)?;
         let r = &self.reconciliacao;
         if r.consultas_inconclusivas == 0
             || r.intervalo_entre_consultas_s == 0
@@ -529,6 +606,38 @@ impl Config {
             Mercado::Spot => self.custos.taxa_spot_pct,
         };
         pct / Decimal::ONE_HUNDRED
+    }
+
+    /// Risco e orçamento do mercado configurado, para o modo ao vivo (R8.D1). Futuros exige
+    /// `[futuros.risco]` (os parâmetros do spot não valem para futuros) e margem isolada.
+    pub fn perfil_ao_vivo(&self) -> Result<Perfil<'_>, ErroDominio> {
+        match self.mercado {
+            Mercado::Spot => Ok(Perfil {
+                mercado: Mercado::Spot,
+                risco: &self.risco,
+                orcamento: &self.orcamento,
+                alavancagem: Decimal::ONE,
+            }),
+            Mercado::Futuros => {
+                let Some(risco) = &self.futuros.risco else {
+                    return Err(erro(
+                        "futuros ao vivo exige [futuros.risco] com todos os campos: os \
+                         parâmetros de risco do spot não valem para futuros",
+                    ));
+                };
+                if self.futuros.modo_margem != ModoMargem::Isolated {
+                    return Err(erro(
+                        "futuros ao vivo só com margem isolada (futuros.modo_margem = \"isolated\")",
+                    ));
+                }
+                Ok(Perfil {
+                    mercado: Mercado::Futuros,
+                    risco,
+                    orcamento: &self.futuros.orcamento,
+                    alavancagem: Decimal::from(self.futuros.alavancagem),
+                })
+            }
+        }
     }
 
     /// Alavancagem efetiva: a configurada em futuros, 1 no spot.
@@ -965,5 +1074,145 @@ mod testes {
             assert!(e.to_string().contains("reconciliacao"), "{t}: {e}");
         }
         assert!(com("[reconciliacao]\nxyz = 1").is_err());
+    }
+
+    const RISCO_FUTUROS: &str = "[futuros.risco]
+risco_por_operacao_pct = 0.5
+stop_loss_pct = 1.5
+max_alocacao_por_posicao_pct = 10
+max_posicoes_abertas = 2
+perda_diaria_max_pct = 3
+";
+
+    #[test]
+    fn perfil_do_spot_e_o_risco_e_o_orcamento_de_sempre() {
+        let c = com("[orcamento]\nUSDT = 100\n").unwrap();
+        let p = c.perfil_ao_vivo().unwrap();
+        assert_eq!(p.mercado, Mercado::Spot);
+        assert_eq!(p.risco, &c.risco);
+        assert_eq!(p.orcamento.get("USDT"), Some(&Decimal::from(100)));
+        assert_eq!(p.alavancagem, Decimal::ONE);
+        // [futuros.risco] não muda o spot
+        let c = com(&format!("{RISCO_FUTUROS}[orcamento]\nUSDT = 100\n")).unwrap();
+        assert_eq!(c.perfil_ao_vivo().unwrap().risco, &ConfigRisco::default());
+    }
+
+    #[test]
+    fn futuros_ao_vivo_exige_o_proprio_perfil_e_nao_herda_o_do_spot() {
+        // sem [futuros.risco]: recusado, mesmo com [risco] e [orcamento] do spot
+        let c = com("mercado = \"futuros\"\n[risco]\nstop_loss_pct = 2\n[orcamento]\nUSDT = 100\n")
+            .unwrap();
+        let e = c.perfil_ao_vivo().unwrap_err().to_string();
+        assert!(e.contains("[futuros.risco]"), "{e}");
+
+        let c = com(&format!(
+            "mercado = \"futuros\"\n[risco]\nstop_loss_pct = 2\n[orcamento]\nUSDT = 100\n\
+             [futuros]\nalavancagem = 3\n{RISCO_FUTUROS}[futuros.orcamento]\nUSDT = 40\n"
+        ))
+        .unwrap();
+        let p = c.perfil_ao_vivo().unwrap();
+        assert_eq!(p.mercado, Mercado::Futuros);
+        assert_eq!(
+            p.risco.stop_loss_pct,
+            Decimal::new(15, 1),
+            "não o 2 do spot"
+        );
+        assert_eq!(p.risco.risco_por_operacao_pct, Decimal::new(5, 1));
+        assert_eq!(p.risco.max_posicoes_abertas, 2);
+        assert_eq!(p.risco.take_profit_pct, None);
+        assert_eq!(p.orcamento.get("USDT"), Some(&Decimal::from(40)));
+        assert_eq!(p.orcamento.len(), 1);
+        assert_eq!(p.alavancagem, Decimal::from(3));
+
+        // sem [futuros.orcamento]: vazio (o do spot não vale)
+        let c = com(&format!(
+            "mercado = \"futuros\"\n[orcamento]\nUSDT = 100\n{RISCO_FUTUROS}"
+        ))
+        .unwrap();
+        assert!(c.perfil_ao_vivo().unwrap().orcamento.is_empty());
+    }
+
+    #[test]
+    fn perfil_de_futuros_tem_todos_os_campos_e_os_mesmos_limites() {
+        // cada campo exigido faz falta (nada vem do default)
+        for campo in [
+            "risco_por_operacao_pct",
+            "stop_loss_pct",
+            "max_alocacao_por_posicao_pct",
+            "max_posicoes_abertas",
+            "perda_diaria_max_pct",
+        ] {
+            let sem: String = RISCO_FUTUROS
+                .lines()
+                .filter(|l| !l.starts_with(campo))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            let e = com(&sem).unwrap_err().to_string();
+            assert!(
+                e.contains("missing field") && e.contains(campo),
+                "{campo}: {e}"
+            );
+        }
+        let alvo = com(&format!("{RISCO_FUTUROS}take_profit_pct = 4\n")).unwrap();
+        assert_eq!(
+            alvo.futuros.risco.unwrap().take_profit_pct,
+            Some(Decimal::from(4))
+        );
+        assert!(com(&format!("{RISCO_FUTUROS}xyz = 1\n")).is_err());
+        for (velho, novo, campo) in [
+            ("stop_loss_pct = 1.5", "stop_loss_pct = 0", "stop_loss_pct"),
+            (
+                "stop_loss_pct = 1.5",
+                "stop_loss_pct = 101",
+                "stop_loss_pct",
+            ),
+            (
+                "risco_por_operacao_pct = 0.5",
+                "risco_por_operacao_pct = 0",
+                "risco_por_operacao_pct",
+            ),
+            (
+                "max_alocacao_por_posicao_pct = 10",
+                "max_alocacao_por_posicao_pct = 0",
+                "max_alocacao_por_posicao_pct",
+            ),
+            (
+                "max_posicoes_abertas = 2",
+                "max_posicoes_abertas = 0",
+                "max_posicoes_abertas",
+            ),
+            (
+                "perda_diaria_max_pct = 3",
+                "perda_diaria_max_pct = 0",
+                "perda_diaria_max_pct",
+            ),
+        ] {
+            let e = com(&RISCO_FUTUROS.replace(velho, novo))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&format!("futuros.risco.{campo}")), "{novo}: {e}");
+        }
+        let e = com(&format!("{RISCO_FUTUROS}take_profit_pct = 0\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("futuros.risco.take_profit_pct"), "{e}");
+        for o in ["usdt = 1", "USDT = -1"] {
+            let e = com(&format!("[futuros.orcamento]\n{o}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("futuros.orcamento"), "{o}: {e}");
+        }
+    }
+
+    #[test]
+    fn futuros_ao_vivo_so_com_margem_isolada() {
+        let c = com(&format!(
+            "mercado = \"futuros\"\n[futuros]\nmodo_margem = \"cross\"\n{RISCO_FUTUROS}"
+        ))
+        .unwrap();
+        let e = c.perfil_ao_vivo().unwrap_err().to_string();
+        assert!(e.contains("isolada"), "{e}");
+        // o backtest de futuros com cross continua lendo (paridade com o Python)
+        assert_eq!(c.futuros.modo_margem, ModoMargem::Cross);
     }
 }

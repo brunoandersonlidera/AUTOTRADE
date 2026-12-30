@@ -39,6 +39,23 @@ perda_diaria_max_pct = 5.0        # atingido isso, não abre novas posições no
 alavancagem = 2                   # baixa de propósito
 modo_margem = "isolated"          # isolated ou cross
 stop_na_corretora = true          # envia ordem STOP_MARKET reduce-only (só modo real)
+# Ao vivo (robô Rust, R8), "isolated" é obrigatório.
+
+# [futuros.risco]
+# Perfil de risco de futuros ao vivo (robô Rust, R8). SEM PADRÃO e sem herdar o [risco] do spot:
+# sem esta seção, futuros ao vivo é recusado. Todos os campos são exigidos (take_profit_pct é
+# opcional = sem alvo). Os valores são decisão do dono. O backtest de futuros segue a
+# referência Python e usa o [risco] acima.
+# risco_por_operacao_pct = ...
+# stop_loss_pct = ...
+# max_alocacao_por_posicao_pct = ...
+# max_posicoes_abertas = ...
+# perda_diaria_max_pct = ...
+
+# [futuros.orcamento]
+# Máximo de margem comprometida em futuros, por ativo (separado do [orcamento] do spot).
+# SEM PADRÃO: decisão do dono.
+# USDT = ...
 
 [custos]
 taxa_spot_pct = 0.10
