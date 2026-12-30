@@ -2477,3 +2477,67 @@ fn venda_do_robo_nao_prova_liberacao() {
     ));
     assert_eq!(posicoes(&b)[0].qtd, d("1.5"));
 }
+
+#[test]
+fn liberacao_e_recusada_com_saida_do_robo_em_cada_estado_sem_desfecho() {
+    // R7b.D3: nos seis estados a venda do robô pode executar (ou já ter executado sem que o
+    // robô saiba); liberar aí tiraria a mesma quantidade duas vezes da posição.
+    type Caminho = &'static [EstadoOrdem];
+    let caminhos: [(EstadoOrdem, Caminho); 6] = [
+        (EstadoOrdem::Preparada, &[]),
+        (EstadoOrdem::EmEnvio, &[EstadoOrdem::EmEnvio]),
+        (
+            EstadoOrdem::Aberta,
+            &[EstadoOrdem::EmEnvio, EstadoOrdem::Aberta],
+        ),
+        (
+            EstadoOrdem::Parcial,
+            &[
+                EstadoOrdem::EmEnvio,
+                EstadoOrdem::Aberta,
+                EstadoOrdem::Parcial,
+            ],
+        ),
+        (
+            EstadoOrdem::Incerta,
+            &[EstadoOrdem::EmEnvio, EstadoOrdem::Incerta],
+        ),
+        (
+            EstadoOrdem::EmConciliacao,
+            &[
+                EstadoOrdem::EmEnvio,
+                EstadoOrdem::Incerta,
+                EstadoOrdem::EmConciliacao,
+            ],
+        ),
+    ];
+    for (alvo, caminho) in caminhos {
+        let mut b = Banco::em_memoria().unwrap();
+        posicao(&mut b, "a", "ca", "2", "60");
+        b.registrar_fill(&manual("m1", "0.5", 10)).unwrap();
+        let mut n = nova("s", "cs");
+        n.qtd = d("2");
+        n.lado = LadoOrdem::Venda;
+        b.inserir_intencao("binance", &Intencao::nova(n).unwrap(), None)
+            .unwrap();
+        for (i, e) in caminho.iter().enumerate() {
+            let em = t(11 + i64::try_from(i).unwrap());
+            if *e == EstadoOrdem::EmEnvio {
+                b.iniciar_envio(&did("s"), em).unwrap();
+            } else {
+                b.transicionar(&did("s"), *e, em).unwrap();
+            }
+        }
+        assert_eq!(estado(&b, "s"), alvo);
+        assert_eq!(livres(&b), vec![("m1".to_owned(), d("0.5"))], "{alvo:?}");
+        let r = b.liberar_venda_manual(&pedido_lib("0.5"), t(20));
+        assert!(
+            matches!(&r, Err(ErroArmazenamento::LiberacaoRecusada(m)) if m.contains("sem desfecho")),
+            "{alvo:?}: {r:?}"
+        );
+        assert!(liberacoes(&b).is_empty(), "{alvo:?}");
+        assert_eq!(posicoes(&b)[0].qtd, d("2"), "{alvo:?}");
+        assert_eq!(res(&b, "a").devolvido, Decimal::ZERO, "{alvo:?}");
+        assert_eq!(livres(&b), vec![("m1".to_owned(), d("0.5"))], "{alvo:?}");
+    }
+}
