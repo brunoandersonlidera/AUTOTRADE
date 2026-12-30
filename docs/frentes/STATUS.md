@@ -10,7 +10,7 @@ nasce em Rust. Arquitetura: [SPEC-005](../../specs/SPEC-005-arquitetura-rust.md)
 | F0 | Git e linha de base (Python) | — | **CONCLUÍDA PARCIAL** (git + commit + .venv feitos; resto absorvido pela R0) | — |
 | R0 | Reorganizar: Python vira referência, workspace Cargo, arquivos de paridade | base | **APROVADO** | R0.D1–R0.D4 APROVADO |
 | R1 | Domínio e configuração | base | **APROVADO** | R1.D1, R1.D2 APROVADO |
-| R2 | Indicadores e EMA Cross com paridade | base | **A FAZER** | — |
+| R2 | Indicadores e EMA Cross com paridade | base | **EM ANDAMENTO** (R2.D1 entregue) | — |
 | R3 | Backtest e CLI `backtest` com paridade | base / C | aguardando R2 | — |
 | R4 | Exchange falsa, armazenamento SQLite e ciclo de ordens | **A** | aguardando R3 | — |
 | R5 | Risco e reserva transacional | **A** | aguardando R4 | — |
