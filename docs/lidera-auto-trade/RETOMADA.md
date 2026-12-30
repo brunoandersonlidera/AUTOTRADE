@@ -4,9 +4,9 @@ Registro para a próxima sessão. Confira o diff real antes de confiar nestas no
 
 ## 29/12/2026 — dev: R0.D4 e R1 (EM REVISÃO)
 
-**Commits**: `eea4d82` R0.D4 (backtest com alvo 6 %: 2 alvos no spot, 6 nos futuros; nenhum
-candle com stop e alvo juntos, lacuna para teste unitário na R3) · `0d1b11e` R1.D1 (crate
-`autotrade-dominio`: tipos, `EstadoOrdem` com tabela da SPEC-003, `Intencao`) · `5f29162` R1.D2
+**Commits**: `b19de40` R0.D4 (backtest com alvo 6 %: 2 alvos no spot, 6 nos futuros; nenhum
+candle com stop e alvo juntos, lacuna para teste unitário na R3) · `3f1e2b9` R1.D1 (crate
+`autotrade-dominio`: tipos, `EstadoOrdem` com tabela da SPEC-003, `Intencao`) · `7188080` R1.D2
 (`config/autotrade.toml`, `dominio::config`, `Credenciais`/`Segredo`).
 
 **Resultados**: fmt/clippy verdes; `cargo test --workspace` com 36 testes no domínio; pytest da
@@ -21,9 +21,9 @@ começar a R2.D1 (crate `autotrade-indicadores`: EMA/SMA em lote e incremental).
 
 ## 29/12/2026 — dev: R0 completa (EM REVISÃO)
 
-**Commits**: `4473231` linha de base · `f965b4d` plano Rust (revisor) + entregas F0 ·
-`e276149` R0.D1 · `ccde2fa` R0.D2 · `423e4f7` R0.D3 (+ commits de entrega).
-Correção da nota abaixo: o hash da linha de base é `4473231`, e o `.gitattributes` só foi
+**Commits**: `49583d6` linha de base · `ab6aabb` plano Rust (revisor) + entregas F0 ·
+`0b34e78` R0.D1 · `99dd088` R0.D2 · `b100d40` R0.D3 (+ commits de entrega).
+Correção da nota abaixo: o hash da linha de base é `49583d6`, e o `.gitattributes` só foi
 criado na R0.D3 (`testdata/** -text`); na F0 ficou `core.autocrlf=false` no repositório.
 
 **Ambiente local (Windows 11)**: `.venv` com Python 3.12.10 (ccxt 4.6.0, pandas 3.1.2,
