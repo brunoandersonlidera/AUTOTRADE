@@ -52,3 +52,12 @@ dias = 180
 [paper]
 capital_inicial = 1000
 intervalo_segundos = 60
+
+[binance]
+# Endereços REST da Binance Spot. testnet = true usa rest_demo (conta demo, chaves próprias,
+# criadas em demo.binance.com); testnet = false usa rest_producao (dinheiro real).
+# Só https://<host>, sem caminho. Conferido na documentação oficial em 30/12/2026.
+rest_producao = "https://api.binance.com"
+rest_demo = "https://demo-api.binance.com"
+# Janela, em ms, em que um pedido assinado ainda vale (padrão da Binance 5000; máximo 60000).
+recv_window_ms = 5000

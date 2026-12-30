@@ -10,19 +10,35 @@
 //! - [`ClienteBinance::selecionar_pares`]: a seleção `auto` de `robo/dados.py`, por
 //!   `GET /api/v3/ticker/24hr`.
 //!
+//! R6.D2 (pedidos assinados):
+//! - [`assinar`]: HMAC-SHA256 da query; `recvWindow` e `timestamp` pelo relógio do servidor
+//!   ([`ClienteBinance::sincronizar_relogio`]);
+//! - [`ClienteBinance::criar_ordem`], [`ClienteBinance::consultar_ordem_por_client_id`] e
+//!   [`ClienteBinance::cancelar_ordem`], com `newClientOrderId`/`origClientOrderId` da intenção;
+//! - erros de envio: 5xx, -1007 e timeout → resultado desconhecido; 429/418 → suspensão até o
+//!   fim do `Retry-After`;
+//! - endereço por ambiente ([`ClienteBinance::para_ambiente`], seção `[binance]` da config),
+//!   demo por padrão.
+//!
 //! Documentação oficial conferida em **30/12/2026** (developers.binance.com, Spot API:
-//! market-data-endpoints, general-endpoints, filters e general-api-information; as páginas de
-//! filtros e de informação geral diziam "Last modified on December 28, 2026").
+//! market-data-endpoints, general-endpoints, filters, general-api-information,
+//! trading-endpoints, account-endpoints, enums, errors e demo-mode; as páginas de filtros,
+//! informação geral, erros, enums e demo diziam "Last modified on December 28, 2026").
 //!
 //! Testes só com `wiremock` e respostas sintéticas. Nenhum teste chama a Binance.
 
+mod assinatura;
 mod http;
 mod info;
 mod klines;
+mod ordens;
 mod pares;
+mod tempo;
 
+pub use assinatura::assinar;
 pub use http::{ClienteBinance, ErroBinance};
 pub use info::{Catalogo, FiltroLote, FiltroNocional, FiltroPreco, FiltrosSimbolo, InfoSimbolo};
+pub use ordens::VENUE;
 pub use pares::{BASES_EXCLUIDAS, SUFIXOS_ALAVANCADOS, candidato_auto};
 
 use autotrade_dominio::Simbolo;

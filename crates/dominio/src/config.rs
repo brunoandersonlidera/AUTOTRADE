@@ -11,7 +11,7 @@ use std::fmt;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
 
-use crate::{ErroDominio, Mercado, Simbolo};
+use crate::{Ambiente, ErroDominio, Mercado, Simbolo};
 
 /// Pares operados: `"auto"` (os N de maior volume) ou uma lista.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +231,72 @@ impl Default for ConfigPaper {
     }
 }
 
+/// Endereços REST da Binance Spot por ambiente e janela de recepção dos pedidos assinados.
+/// Não existe no `config.yaml` da referência (o ccxt escolhia sozinho). Valores da
+/// documentação oficial conferida em 30/12/2026: produção `https://api.binance.com`, conta
+/// demo `https://demo-api.binance.com`; `recvWindow` padrão 5000 ms, máximo 60000.
+/// Qual dos dois vale é decidido por `testnet` ([`Config::ambiente`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConfigBinance {
+    pub rest_producao: String,
+    pub rest_demo: String,
+    pub recv_window_ms: u32,
+}
+
+impl Default for ConfigBinance {
+    fn default() -> Self {
+        ConfigBinance {
+            rest_producao: "https://api.binance.com".to_owned(),
+            rest_demo: "https://demo-api.binance.com".to_owned(),
+            recv_window_ms: 5000,
+        }
+    }
+}
+
+/// Maior `recvWindow` aceito pela Binance (ms).
+pub const RECV_WINDOW_MAXIMO_MS: u32 = 60_000;
+
+impl ConfigBinance {
+    /// Base REST do ambiente.
+    pub fn rest(&self, ambiente: Ambiente) -> &str {
+        match ambiente {
+            Ambiente::Demo => &self.rest_demo,
+            Ambiente::Producao => &self.rest_producao,
+        }
+    }
+
+    fn validar(&self) -> Result<(), ErroDominio> {
+        for (nome, url) in [
+            ("binance.rest_producao", &self.rest_producao),
+            ("binance.rest_demo", &self.rest_demo),
+        ] {
+            let resto = url.strip_prefix("https://").unwrap_or_default();
+            let host_ok = !resto.is_empty()
+                && resto
+                    .trim_end_matches('/')
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
+            if !host_ok {
+                return Err(erro(format!(
+                    "{nome} deve ser https://<host>, sem caminho nem parâmetros"
+                )));
+            }
+        }
+        if self.rest_producao.trim_end_matches('/') == self.rest_demo.trim_end_matches('/') {
+            return Err(erro(
+                "binance.rest_demo não pode ser igual a binance.rest_producao",
+            ));
+        }
+        if !(1..=RECV_WINDOW_MAXIMO_MS).contains(&self.recv_window_ms) {
+            return Err(erro(format!(
+                "binance.recv_window_ms deve estar entre 1 e {RECV_WINDOW_MAXIMO_MS}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Configuração completa. Campo ausente = default do `config.yaml` da referência.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -248,6 +314,7 @@ pub struct Config {
     pub paper: ConfigPaper,
     /// `true` = conta demo/testnet. Padrão do projeto; não mudar o default.
     pub testnet: bool,
+    pub binance: ConfigBinance,
 }
 
 impl Default for Config {
@@ -268,6 +335,7 @@ impl Default for Config {
             backtest: ConfigBacktest::default(),
             paper: ConfigPaper::default(),
             testnet: true,
+            binance: ConfigBinance::default(),
         }
     }
 }
@@ -383,7 +451,17 @@ impl Config {
         }
         Simbolo::novo("X", &self.moeda_cotacao)
             .map_err(|_| erro(format!("moeda_cotacao inválida: {:?}", self.moeda_cotacao)))?;
+        self.binance.validar()?;
         Ok(())
+    }
+
+    /// `testnet = true` (o padrão) é a conta demo; só `false` é produção.
+    pub fn ambiente(&self) -> Ambiente {
+        if self.testnet {
+            Ambiente::Demo
+        } else {
+            Ambiente::Producao
+        }
     }
 
     /// Taxa por lado como fração (ex.: 0,10 % → 0,001), conforme o mercado.
@@ -706,5 +784,55 @@ mod testes {
     #[test]
     fn campo_desconhecido_em_secao_e_rejeitado() {
         assert!(com("[risco]\nstop = 3").is_err());
+    }
+
+    #[test]
+    fn binance_padrao_e_demo() {
+        let c = Config::default();
+        assert_eq!(c.ambiente(), Ambiente::Demo);
+        assert_eq!(c.binance.rest(c.ambiente()), "https://demo-api.binance.com");
+        assert_eq!(
+            c.binance.rest(Ambiente::Producao),
+            "https://api.binance.com"
+        );
+        assert_eq!(c.binance.recv_window_ms, 5000);
+        let real = com("testnet = false").unwrap();
+        assert_eq!(real.ambiente(), Ambiente::Producao);
+        assert_eq!(
+            real.binance.rest(real.ambiente()),
+            "https://api.binance.com"
+        );
+    }
+
+    #[test]
+    fn binance_aceita_outros_hosts_https() {
+        let c = com(
+            "[binance]\nrest_demo = \"https://testnet.binance.vision/\"\nrecv_window_ms = 60000",
+        )
+        .unwrap();
+        assert_eq!(
+            c.binance.rest(Ambiente::Demo),
+            "https://testnet.binance.vision/"
+        );
+        assert_eq!(c.binance.rest_producao, "https://api.binance.com");
+        assert!(com("[binance]\nrest_producao = \"https://api-gcp.binance.com:443\"").is_ok());
+    }
+
+    #[test]
+    fn binance_recusa_endereco_ou_janela_invalidos() {
+        for t in [
+            "rest_demo = \"http://demo-api.binance.com\"",
+            "rest_demo = \"demo-api.binance.com\"",
+            "rest_demo = \"https://\"",
+            "rest_demo = \"https://demo-api.binance.com/api\"",
+            "rest_demo = \"https://demo-api.binance.com?x=1\"",
+            "rest_producao = \"https://api.binance.com/\"\nrest_demo = \"https://api.binance.com\"",
+            "recv_window_ms = 0",
+            "recv_window_ms = 60001",
+        ] {
+            let e = com(&format!("[binance]\n{t}")).unwrap_err();
+            assert!(e.to_string().contains("binance."), "{t}: {e}");
+        }
+        assert!(com("[binance]\nrecv_window_ms = 1").is_ok());
     }
 }
