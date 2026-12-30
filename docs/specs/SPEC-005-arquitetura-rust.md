@@ -1,6 +1,6 @@
 # SPEC-005 — Arquitetura da implementação em Rust
 
-- Estado: proposta aprovada pelo dono (reescrita em Rust, 29/12/2026) · ADR: [0003](../docs/adr/0003-reescrita-em-rust.md)
+- Estado: proposta aprovada pelo dono (reescrita em Rust, 29/12/2026) · ADR: [0003](../decisions/0003-reescrita-em-rust.md)
 - Comportamento: SPEC-001 (estratégia), SPEC-002 (risco), SPEC-003 (ordens), SPEC-004 (contratos).
 - Referência executável: `referencia/python/` + arquivos de paridade em `testdata/paridade/`.
 

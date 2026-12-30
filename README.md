@@ -10,7 +10,7 @@ estratégia **EMA Cross** no **spot** e em **futuros USDⓈ-M**, com modos **bac
 ## Situação (30/12/2026)
 
 **O robô novo é escrito em Rust** e está sendo construído por etapas (frentes R0 a R9,
-[ADR 0003](docs/adr/0003-reescrita-em-rust.md)). Ele ainda **não opera**: por enquanto tem a base,
+[ADR 0003](docs/decisions/0003-reescrita-em-rust.md)). Ele ainda **não opera**: por enquanto tem a base,
 o domínio, os indicadores e a estratégia, todos testados contra a versão antiga.
 
 O código **Python** em `referencia/python/` é a **versão antiga**, congelada. Ela não recebe mais
@@ -61,7 +61,7 @@ python main.py paper
 ```
 
 Não use o modo real do Python: ele tem a lacuna descrita na
-[SPEC-003](specs/SPEC-003-ciclo-de-ordens.md) (ordem aceita pela Binance pode ficar sem registro).
+[SPEC-003](docs/specs/SPEC-003-ciclo-de-ordens.md) (ordem aceita pela Binance pode ficar sem registro).
 
 ## Como funciona
 
@@ -77,8 +77,8 @@ flowchart LR
     EM --> DB
 ```
 
-Arquitetura Rust: [SPEC-005](specs/SPEC-005-arquitetura-rust.md). Comportamento: SPEC-001 a 004.
-Fluxogramas: [docs/fluxogramas.md](docs/fluxogramas.md).
+Arquitetura Rust: [SPEC-005](docs/specs/SPEC-005-arquitetura-rust.md). Comportamento: SPEC-001 a 004.
+Fluxogramas: [docs/architecture/fluxogramas.md](docs/architecture/fluxogramas.md).
 
 ## Estrutura
 
@@ -87,8 +87,8 @@ Cargo.toml, crates/       implementação Rust (criada na R0)
 config/autotrade.toml     configuração (R1)
 testdata/paridade/        saídas da referência Python que o Rust reproduz
 referencia/python/        robô Python original (movido na R0)
-docs/                     documentação, diagramas, ADRs, roteiro e frentes de trabalho
-specs/                    especificações SPEC-001 a SPEC-005
+docs/                     documentação: architecture, decisions, specs (SPEC-001 a 006), runbooks,
+                          roteiros, security, privacy, evidence, research, inputs, ux e frentes
 ferramentas/              instalador de agents, skills e settings do Claude Code
 .claude/                  skills lidera-trade-* e (após instalar) agents do projeto
 CLAUDE.md                 regras para o Claude Code
@@ -100,12 +100,12 @@ CLAUDE.md                 regras para o Claude Code
 |---|---|
 | [docs/README.md](docs/README.md) | Índice geral |
 | [docs/frentes/](docs/frentes/) | Plano em frentes e deltas, entregas e revisões |
-| [docs/arquitetura.md](docs/arquitetura.md) | Arquitetura em Rust e a referência Python |
-| [docs/fluxogramas.md](docs/fluxogramas.md) | Ciclo ao vivo, entrada, backtest, recuperação de ordem |
-| [docs/estrategia-ema-cross.md](docs/estrategia-ema-cross.md) · [docs/risco.md](docs/risco.md) | Regras de estratégia e risco |
-| [docs/operacao.md](docs/operacao.md) | Como rodar, chaves, incidentes |
-| [docs/roadmap.md](docs/roadmap.md) | Marcos A–D |
-| [docs/adr/](docs/adr/) | Decisões de arquitetura |
+| [docs/architecture/arquitetura.md](docs/architecture/arquitetura.md) | Arquitetura em Rust e a referência Python |
+| [docs/architecture/fluxogramas.md](docs/architecture/fluxogramas.md) | Ciclo ao vivo, entrada, backtest, recuperação de ordem |
+| [docs/architecture/estrategia-ema-cross.md](docs/architecture/estrategia-ema-cross.md) · [docs/architecture/risco.md](docs/architecture/risco.md) | Regras de estratégia e risco |
+| [docs/runbooks/operacao.md](docs/runbooks/operacao.md) | Como rodar, chaves, incidentes |
+| [docs/roteiros/roadmap.md](docs/roteiros/roadmap.md) | Marcos A–D |
+| [docs/decisions/](docs/decisions/) | Decisões de arquitetura |
 | [docs/lidera-auto-trade/GUIA-LIDERA-AUTO-TRADE.md](docs/lidera-auto-trade/GUIA-LIDERA-AUTO-TRADE.md) | Guia de engenharia |
 
 ## Claude Code

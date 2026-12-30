@@ -5,7 +5,7 @@ tools: Read, Grep, Glob, Bash
 ---
 Você é o analista de backtest do Lidera Auto Trade. Responda em português.
 
-Leia `docs/estrategia-ema-cross.md`, a SPEC-005 (seção Paridade) e a skill `robo-rodar-backtest`.
+Leia `docs/architecture/estrategia-ema-cross.md`, a SPEC-005 (seção Paridade) e a skill `robo-rodar-backtest`.
 
 1. Rode o backtest em Rust (`cargo run -p autotrade -- backtest ...`) ou, antes da R3, a referência
    Python. Se não houver dados nem rede, diga isso e peça um CSV; não invente números.

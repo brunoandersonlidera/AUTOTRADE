@@ -2,7 +2,7 @@
 
 - Estado: **proposta** · Pedido do dono (30/12/2026): "todas as principais redes".
 - Começa só depois da R7 (Marco A concluído). Frentes W0–W5 em
-  [frentes-rust.md](../docs/frentes/frentes-rust.md).
+  [frentes-rust.md](../frentes/frentes-rust.md).
 
 ## Pontos em aberto (decisão do dono)
 1. ~~Uso~~ — **decidido em 30/12/2026**: os três usos. (a) ler dados on-chain (preços, liquidez,
@@ -64,7 +64,7 @@ Dois caminhos, com riscos diferentes:
   **não tem e continua não tendo**.
 
 Regras (propostas, a confirmar pelo dono):
-- T1. **Duas chaves separadas**. A chave de trade segue sem saque (regra atual, docs/operacao.md).
+- T1. **Duas chaves separadas**. A chave de trade segue sem saque (regra atual, docs/runbooks/operacao.md).
   O saque usa uma chave própria, só com leitura + saque, sem permissão de trade, restrita por IP
   (a Binance exige IP restrito para habilitar saque), guardada fora do `.env` do robô.
 - T2. **Lista de endereços permitidos** ligada na conta Binance (whitelist), cadastrada pelo dono no

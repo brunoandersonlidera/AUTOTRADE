@@ -6,8 +6,8 @@ description: Adicionar ou alterar uma estratégia ou indicador do robô em Rust,
 
 Pedido do usuário — $ARGUMENTS
 
-Leia `CLAUDE.md`, `docs/estrategia-ema-cross.md`, `specs/SPEC-001-estrategia-ema-cross.md` e
-`specs/SPEC-005-arquitetura-rust.md`. Para indicadores padronizados siga também `/lidera-trade-indicadores`.
+Leia `CLAUDE.md`, `docs/architecture/estrategia-ema-cross.md`, `docs/specs/SPEC-001-estrategia-ema-cross.md` e
+`docs/specs/SPEC-005-arquitetura-rust.md`. Para indicadores padronizados siga também `/lidera-trade-indicadores`.
 
 ## Procedimento
 1. Escreva a regra em português simples (quando compra, quando vende, parâmetros) e confirme

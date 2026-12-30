@@ -159,4 +159,4 @@ Mapeamento do código atual para o alvo:
 | Emissor | `CorretoraReal.abrir/fechar` | Sem `clientOrderId` estável, sem estado `EM_ENVIO`/`INCERTA` |
 | Reconciliador e ledger | — | Inexistente; floats em vez de decimais exatos |
 
-O plano de evolução está no [roadmap](roadmap.md).
+O plano de evolução está no [roadmap](../roteiros/roadmap.md).

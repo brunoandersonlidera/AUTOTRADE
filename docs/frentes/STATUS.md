@@ -2,8 +2,8 @@
 
 Decisão do dono (29/12/2026): reescrever o robô em **Rust**. O código Python vira **referência**
 (comportamento e arquivos de paridade), não é mais evoluído. A correção de ordens da SPEC-003 já
-nasce em Rust. Arquitetura: [SPEC-005](../../specs/SPEC-005-arquitetura-rust.md) e
-[ADR 0003](../adr/0003-reescrita-em-rust.md).
+nasce em Rust. Arquitetura: [SPEC-005](../specs/SPEC-005-arquitetura-rust.md) e
+[ADR 0003](../decisions/0003-reescrita-em-rust.md).
 
 | Frente | Título | Marco | Estado | Revisão |
 |---|---|---|---|---|

@@ -13,7 +13,7 @@ Gerar sinais de compra e venda a partir do cruzamento de duas EMAs do fechamento
 
 ## Entradas
 DataFrame indexado por `ts` (UTC) com `open, high, low, close, volume`, apenas candles fechados.
-Configuração `estrategia` (ver docs/estrategia-ema-cross.md).
+Configuração `estrategia` (ver docs/architecture/estrategia-ema-cross.md).
 
 ## Saídas
 O mesmo DataFrame com `ema_rapida`, `ema_lenta`, `sinal` ∈ {1, −1, 0}, `permite_long`,

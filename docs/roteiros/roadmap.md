@@ -3,7 +3,7 @@
 Segue a ordem de dependência do guia Lidera (seção 2). Nenhum marco libera dinheiro real por si.
 
 > **Reescrita em Rust (29/12/2026)**: os marcos são entregues pelas frentes R0–R9 de
-> [frentes/frentes-rust.md](frentes/frentes-rust.md). R0–R3 recriam o Marco 0 em Rust com paridade;
+> [frentes/frentes-rust.md](../frentes/frentes-rust.md). R0–R3 recriam o Marco 0 em Rust com paridade;
 > R4–R7 entregam o Marco A; R8 futuros; R9 fechamento. Os itens abaixo continuam como critérios.
 
 ```mermaid
