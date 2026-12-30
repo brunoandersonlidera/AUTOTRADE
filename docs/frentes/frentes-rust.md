@@ -148,8 +148,9 @@ marcação, funding registrado. Testes com servidor falso.
 
 # Frentes Web3 (propostas, depois da R7) — SPEC-006
 
-Só começam depois da R7 aprovada e de o dono responder os pontos em aberto da SPEC-006 (uso e
-lista de redes). A ordem abaixo é a proposta; pode mudar com a resposta.
+Só começam depois da R7 aprovada. Uso decidido pelo dono em 30/12/2026: ler dados, operar em
+corretoras descentralizadas e transferir entre a Binance e carteira própria. Falta confirmar a
+lista de redes e as regras de transferência (SPEC-006 T1–T7). A ordem abaixo é a proposta; pode mudar com a resposta.
 
 - **W0 — Decisão e base**: confirmar uso e redes; crate `autotrade-onchain` com tipos (`Cadeia`,
   `Endereco`, `Token`, `Montante` em 256 bits, `TxId`) e trait `Rede`; conferir versões de `alloy`,
@@ -159,8 +160,11 @@ lista de redes). A ordem abaixo é a proposta; pode mudar com a resposta.
 - **W2 — Leitura Solana**: saldos SPL e preços de pools; testes com `solana-test-validator`.
 - **W3 — Carteira e assinatura**: crate `autotrade-carteira` isolado, chave fora do motor, limites
   de valor, lista fechada de contratos (SPEC-006 R1–R4).
-- **W4 — Escrita EVM em testnet** (só se o uso incluir operar ou transferir): swap/transferência
+- **W4 — Escrita EVM em testnet**: swap/transferência
   com intenção durável, nonce controlado, simulação antes do envio, reconciliação por hash.
 - **W5 — Escrita Solana em testnet**: idem para Solana.
+- **W6 — Transferências Binance ↔ carteira** (testnet/valores mínimos): depósito pela carteira para o
+  endereço consultado na API; saque com chave própria só de saque, lista de endereços, limites,
+  envio de teste, confirmação manual e reconciliação por `withdrawOrderId` (SPEC-006 T1–T7).
 
 Ativação com fundos reais fica fora destas frentes, como no restante do projeto.

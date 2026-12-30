@@ -11,3 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+csv.workspace = true
+proptest.workspace = true

@@ -13,6 +13,7 @@ Sem ler o conteúdo de `.env`, verifique:
    cabeçalhos nem query assinada.
 4. Entradas externas validadas por esquema e tratadas como dado; IA sem chaves e sem poder de mudar limites.
 5. Dependências: `cargo audit` (se instalado) e `cargo tree -d`; no Python, versões em `requirements.txt`.
-6. Orientação de chaves: sem saque, restrita por IP, uma por ambiente.
+6. Orientação de chaves: chave de trade sem saque, restrita por IP, uma por ambiente. Saque só com
+   chave separada sem trade, lista de endereços e confirmação manual (SPEC-006 T1–T7).
 
 Entregue: achados por severidade (crítico, alto, médio, baixo) com arquivo:linha e correção.

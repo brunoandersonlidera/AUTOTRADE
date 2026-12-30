@@ -5,9 +5,9 @@
   [frentes-rust.md](../docs/frentes/frentes-rust.md).
 
 ## Pontos em aberto (decisão do dono)
-1. **Uso**: (a) só ler dados on-chain (preços, liquidez, grandes carteiras); (b) operar em
-   corretoras descentralizadas (ex.: Uniswap, PancakeSwap); (c) consultar saldos e transferir entre
-   a Binance e carteira própria. Pode ser mais de um.
+1. ~~Uso~~ — **decidido em 30/12/2026**: os três usos. (a) ler dados on-chain (preços, liquidez,
+   saldos); (b) operar em corretoras descentralizadas (ex.: Uniswap, PancakeSwap); (c) transferir
+   fundos entre a Binance e carteira própria, nos dois sentidos.
 2. **Lista de redes** que contam como "principais". Proposta inicial: Ethereum, BNB Chain,
    Arbitrum, Base, Polygon, Optimism, Avalanche C-Chain (todas compatíveis com EVM) e Solana.
 3. **Provedores de RPC** (nós próprios ou serviços pagos) e orçamento de chamadas.
@@ -56,6 +56,28 @@ Os estados da SPEC-003 continuam valendo: `EM_ENVIO` = transação assinada e gr
 broadcast; `INCERTA` = enviada sem recibo; reconciliação por hash/nonce; nunca reenviar com
 outro nonce sem antes provar que o anterior não entrou.
 
+## Transferências Binance ↔ carteira (uso c)
+Dois caminhos, com riscos diferentes:
+- **Carteira → Binance**: transação on-chain para o endereço de depósito da conta (consultado pela
+  API, nunca digitado nem vindo de texto externo). Segue os requisitos de escrita on-chain abaixo.
+- **Binance → carteira**: saque pela API da Binance. Exige permissão de saque, que a chave de trade
+  **não tem e continua não tendo**.
+
+Regras (propostas, a confirmar pelo dono):
+- T1. **Duas chaves separadas**. A chave de trade segue sem saque (regra atual, docs/operacao.md).
+  O saque usa uma chave própria, só com leitura + saque, sem permissão de trade, restrita por IP
+  (a Binance exige IP restrito para habilitar saque), guardada fora do `.env` do robô.
+- T2. **Lista de endereços permitidos** ligada na conta Binance (whitelist), cadastrada pelo dono no
+  site da Binance. O robô nunca cadastra endereço nem aceita endereço fora da lista local.
+- T3. **Limite por valor**: por saque, por dia e total, em configuração; acima disso, recusa.
+- T4. **Envio de teste** com valor mínimo para todo endereço novo (ou rede nova) antes do primeiro
+  envio normal; o envio normal só depois de o teste aparecer confirmado no destino.
+- T5. **Confirmação manual a cada saque/transferência**: o robô prepara a intenção (ativo, rede,
+  endereço, valor, taxa) e espera o dono confirmar no terminal. Nada automático por sinal de estratégia.
+- T6. **Sem retentativa automática**, como nas ordens: saque com resposta perdida vira `INCERTA` e é
+  reconciliado pelo histórico de saques (`withdrawOrderId` próprio e estável) antes de qualquer ação.
+- T7. Rede de saque explícita e igual à rede do endereço; nunca escolher rede por padrão.
+
 ## Requisitos de segurança (obrigatórios antes de qualquer escrita on-chain)
 - R1. Chave em cofre ou carteira dedicada com saldo limitado; nunca em `.env` de produção, log ou prompt.
 - R2. Lista fechada de contratos e tokens permitidos por rede (endereços verificados); nada vindo de texto externo.
@@ -72,4 +94,6 @@ outro nonce sem antes provar que o anterior não entrou.
 - **R4 (ledger)**: ativo da taxa pode ser diferente do ativo negociado (já previsto para BNB);
   gás entra pelo mesmo caminho.
 - **R5 (risco)**: orçamento e limites por `venue`, para somar exposição entre Binance e carteiras.
+- **R4 (ledger)**: lançamento de transferência entre `venue`s (saída, trânsito, entrada, taxa), para
+  o saldo em trânsito não sumir nem contar duas vezes.
 - **R2 e R3**: nada muda (indicadores e backtest não dependem da origem do preço).

@@ -50,6 +50,7 @@ Para recomeçar o paper do zero, pare o robô e apague `estado/paper_<mercado>.j
 1. Copie `.env.example` para `.env` e preencha `BINANCE_API_KEY` e `BINANCE_API_SECRET`.
 2. Para a demo, gere as chaves em demo.binance.com → API Management.
 3. Para conta real: **sem permissão de saque**, restrita ao seu IP, uma chave por robô/ambiente.
+   Isto vale para a chave de trade. Saques (SPEC-006, uso futuro) usam outra chave, sem trade.
 4. Nunca envie chaves por chat, e-mail ou commit. O `.gitignore` já exclui o `.env`.
 5. Se suspeitar de vazamento: revogue a chave na Binance, gere outra e confira ordens e acessos.
 

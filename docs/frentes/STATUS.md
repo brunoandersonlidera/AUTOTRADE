@@ -18,7 +18,7 @@ nasce em Rust. Arquitetura: [SPEC-005](../../specs/SPEC-005-arquitetura-rust.md)
 | R7 | Motor ao vivo: paper, fills, conciliação, CLI `paper`/`real` | **A** / D | aguardando R6 | — |
 | R8 | Futuros USDⓈ-M | — | aguardando R7 | — |
 | R9 | Fechamento e documentação | — | aguardando R8 | — |
-| W0–W5 | Web3: leitura e operação on-chain (SPEC-006, proposta) | — | aguardando R7 e decisão do dono (uso e redes) | — |
+| W0–W6 | Web3: leitura, operação on-chain e transferências (SPEC-006, proposta) | — | aguardando R7; uso decidido, falta confirmar redes e regras de transferência | — |
 | G0 | Publicar no GitHub (público, MIT) | — | **APROVADO** (publicado em main bffdc7e, origin HTTPS) | G0.D1 APROVADO |
 
 Estados: A FAZER · EM ANDAMENTO · EM REVISÃO · AJUSTAR · APROVADO.
