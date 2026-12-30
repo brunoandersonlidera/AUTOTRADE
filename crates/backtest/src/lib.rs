@@ -11,12 +11,16 @@
 //!
 //! Limitações (iguais às do Python): não há funding nem liquidação em futuros.
 
+mod dados;
+
 use std::fmt;
 
 use autotrade_dominio::config::{Config, ConfigRisco};
 use autotrade_dominio::{Candle, DateTime, Decimal, Lado, Mercado, SaidaSinal, Sinal, Utc};
 use autotrade_estrategia::{ErroEstrategia, Estrategia};
 use autotrade_risco::{precos_saida, tamanho_posicao};
+
+pub use dados::{ErroCsv, carregar_csv, ler_candles};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ErroBacktest {

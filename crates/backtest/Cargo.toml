@@ -14,4 +14,9 @@ workspace = true
 autotrade-dominio.workspace = true
 autotrade-estrategia.workspace = true
 autotrade-risco.workspace = true
+chrono.workspace = true
+csv.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

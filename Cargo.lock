@@ -38,6 +38,9 @@ dependencies = [
  "autotrade-dominio",
  "autotrade-estrategia",
  "autotrade-risco",
+ "chrono",
+ "csv",
+ "serde_json",
  "thiserror",
 ]
 
