@@ -15,13 +15,13 @@ nasce em Rust. Arquitetura: [SPEC-005](../specs/SPEC-005-arquitetura-rust.md) e
 | R4 | Exchange falsa, armazenamento SQLite e ciclo de ordens | **A** | **APROVADO** | R4.D1–R4.D3 APROVADO · R4.D4 AJUSTAR → R4.D5 APROVADO |
 | R5 | Risco e reserva transacional | **A** | **APROVADO** | R5.D1, R5.D3 APROVADO · R5.D2/R5.D4 AJUSTAR → R5.D5 APROVADO |
 | R6 | Adaptador Binance Spot (sem rede nos testes) | **A** | **APROVADO** | R6.D1, R6.D2, R6.D3 APROVADO (pendência p/ R7: stream de dados do usuário antes do REST) |
-| R7 | Motor ao vivo: paper, fills, conciliação, CLI `paper`/`real` | **A** / D | **EM REVISÃO** (ajuste da R7.D3 entregue na R7.D5) | R7.D1, R7.D2, R7.D4 APROVADO · R7.D3 AJUSTAR → R7.D5 EM REVISÃO (testes de que `real` demo fala só com `rest_demo`, confirmado só com `rest_producao`, e `paper` só com dados públicos da produção) · decisão do stop recusado: **com o dono** |
+| R7 | Motor ao vivo: paper, fills, conciliação, CLI `paper`/`real` | **A** / D | **APROVADO** | R7.D1, R7.D2, R7.D4 APROVADO · R7.D3 AJUSTAR → R7.D5 APROVADO · decisão do stop recusado e valor do orçamento: **com o dono** |
 | R7b | Leitura contínua de ordens e fills, liberação por venda manual, alerta de negócio repetido | **A** | A FAZER (pré-requisito do modo produção; não bloqueia paper e demo) | decidido na revisão R7.D3 |
-| R8 | Futuros USDⓈ-M | — | aguardando R7 | — |
+| R8 | Futuros USDⓈ-M | — | aguardando R7b | — |
 | R9 | Fechamento e documentação | — | aguardando R8 | — |
 | W0–W6 | Web3: leitura, operação on-chain e transferências (SPEC-006, proposta) | — | aguardando R7; uso decidido, falta confirmar redes e regras de transferência | — |
 | G0 | Publicar no GitHub (público, MIT) | — | **APROVADO** (publicado em main bffdc7e, origin HTTPS) | G0.D1 APROVADO |
-| D1 | Reorganizar `docs/` (architecture, decisions, specs, runbooks, roteiros, security, privacy, evidence, research, inputs, ux) | — | **EM REVISÃO** (script rodado: 16 movidos, "links ok", 2ª execução "nada a mover"; 406 testes, pytest 10, cenários OK) | ver [revisoes/PEDIDO-D1-estrutura-docs.md](revisoes/PEDIDO-D1-estrutura-docs.md) |
+| D1 | Reorganizar `docs/` (architecture, decisions, specs, runbooks, roteiros, security, privacy, evidence, research, inputs, ux) | — | **APROVADO** | D1 APROVADO ([pedido](revisoes/PEDIDO-D1-estrutura-docs.md)) |
 
 Estados: A FAZER · EM ANDAMENTO · EM REVISÃO · AJUSTAR · APROVADO.
 O dev muda para EM ANDAMENTO / EM REVISÃO; só o revisor marca APROVADO ou AJUSTAR.
