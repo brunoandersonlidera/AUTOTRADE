@@ -236,6 +236,27 @@ pub fn importar_python(
     Ok(linhas)
 }
 
+/// Cliente de dados do `paper`: `rest_producao`, só dados públicos, **sem credenciais**. As
+/// ordens do paper são simuladas; nada assinado sai daqui.
+pub fn cliente_dados_paper(cfg: &Config) -> Result<ClienteBinance> {
+    Ok(ClienteBinance::para_ambiente(
+        &cfg.binance,
+        Ambiente::Producao,
+    )?)
+}
+
+/// Cliente assinado do `real`, no ambiente que as travas devolveram ([`trava_real`]): demo fala
+/// só com `rest_demo`; produção, só com `rest_producao`. É a própria trava: o ambiente nunca vem
+/// de outro lugar.
+pub fn cliente_real(
+    cfg: &Config,
+    ambiente: Ambiente,
+    cred: Credenciais,
+    conta: &str,
+) -> Result<ClienteBinance> {
+    Ok(ClienteBinance::para_ambiente(&cfg.binance, ambiente)?.com_credenciais(cred, conta))
+}
+
 /// A corretora simulada do `paper`, com o saldo do razão já gravado neste banco.
 pub fn corretora_paper<D: Exchange>(
     cfg: &Config,
@@ -370,8 +391,7 @@ pub fn paper(cfg: &Config, o: &OpcoesVivo) -> Result<()> {
     for l in importar_python(&mut b.banco, &o.estado_python, "paper", &destino)? {
         println!("{l}");
     }
-    // Só dados públicos de produção; nenhuma chave é lida.
-    let dados = ClienteBinance::para_ambiente(&cfg.binance, Ambiente::Producao)?;
+    let dados = cliente_dados_paper(cfg)?;
     let pares = dados.selecionar_pares(
         &cfg.pares,
         &cfg.moeda_cotacao,
@@ -436,8 +456,7 @@ pub fn real(cfg: &Config, confirmo_dinheiro_real: bool, o: &OpcoesVivo) -> Resul
     for l in importar_python(&mut b.banco, &o.estado_python, modo, &destino)? {
         eprintln!("{l}");
     }
-    let cliente = ClienteBinance::para_ambiente(&cfg.binance, ambiente)?
-        .com_credenciais(cred, o.conta.clone());
+    let cliente = cliente_real(cfg, ambiente, cred, &o.conta)?;
     let pares = cliente.selecionar_pares(
         &cfg.pares,
         &cfg.moeda_cotacao,
@@ -695,6 +714,35 @@ mod testes {
         let usdt: Vec<_> = saldos.iter().filter(|s| s.ativo == "USDT").collect();
         assert_eq!(usdt.len(), 1);
         assert_eq!(usdt[0].livre, d("750"));
+    }
+
+    fn cfg_enderecos() -> Config {
+        cfg("[binance]\nrest_producao = \"https://prod.exemplo\"\n\
+             rest_demo = \"https://demo.exemplo\"")
+    }
+
+    fn chaves_falsas() -> Credenciais {
+        Credenciais::de_variaveis(|_| Some("chave-falsa-de-teste".into())).unwrap()
+    }
+
+    #[test]
+    fn real_fala_so_com_o_endereco_do_ambiente_das_travas() {
+        let c = cfg_enderecos();
+        let demo = cliente_real(&c, Ambiente::Demo, chaves_falsas(), "principal").unwrap();
+        assert_eq!(demo.base(), "https://demo.exemplo");
+        assert_eq!(demo.ambiente(), Ambiente::Demo);
+        assert!(demo.tem_credenciais());
+        assert_eq!(demo.conta(), "principal");
+        let prod = cliente_real(&c, Ambiente::Producao, chaves_falsas(), "principal").unwrap();
+        assert_eq!(prod.base(), "https://prod.exemplo");
+        assert_eq!(prod.ambiente(), Ambiente::Producao);
+    }
+
+    #[test]
+    fn paper_le_dados_publicos_da_producao_sem_chaves() {
+        let dados = cliente_dados_paper(&cfg_enderecos()).unwrap();
+        assert_eq!(dados.base(), "https://prod.exemplo");
+        assert!(!dados.tem_credenciais());
     }
 
     #[test]

@@ -443,3 +443,83 @@ fn real_demo_le_o_demo_spot_antes_da_rede() {
         "{erro}"
     );
 }
+
+/// Servidor TCP local que só conta as conexões: o TLS falha, mas o `accept` acontece e mostra
+/// qual endereço o binário procurou. A mensagem de erro não é usada (ela não mostra a URL).
+struct Escuta {
+    url: String,
+    conexoes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn escutar() -> Escuta {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let porta = l.local_addr().unwrap().port();
+    let conexoes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = conexoes.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Fecha na hora: o cliente recebe EOF no handshake e desiste.
+            drop(s);
+        }
+    });
+    Escuta {
+        url: format!("https://127.0.0.1:{porta}"),
+        conexoes,
+    }
+}
+
+fn contagem(e: &Escuta) -> usize {
+    e.conexoes.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Roda o binário com `rest_demo` e `rest_producao` em dois servidores locais e devolve
+/// quantas conexões cada um recebeu (demo, produção).
+fn quem_recebe(nome: &str, trecho: &str, args: &[&str], entrada: &str) -> (usize, usize) {
+    let p = pasta(nome);
+    let (demo, prod) = (escutar(), escutar());
+    let caminho = p.0.join("autotrade.toml");
+    std::fs::write(
+        &caminho,
+        format!(
+            "pares = [\"BTC/USDT\"]\n{trecho}\n[binance]\nrest_producao = \"{}\"\n\
+             rest_demo = \"{}\"\n",
+            prod.url, demo.url
+        ),
+    )
+    .unwrap();
+    let cfg = caminho.display().to_string();
+    let mut todos = vec!["--config", cfg.as_str()];
+    todos.extend_from_slice(args);
+    todos.extend_from_slice(&["--ciclos", "1"]);
+    let o = autotrade(&p.0, &todos, true, entrada);
+    let (saida, erro) = texto(&o);
+    assert!(o.status.success(), "{nome}: {saida}\n{erro}");
+    (contagem(&demo), contagem(&prod))
+}
+
+#[test]
+fn real_com_testnet_fala_so_com_a_demo() {
+    let (demo, prod) = quem_recebe("rede-demo", "", &["real"], "");
+    assert!(demo > 0, "a demo não foi procurada");
+    assert_eq!(prod, 0, "testnet = true chegou ao endereço de produção");
+}
+
+#[test]
+fn real_confirmado_fala_so_com_a_producao() {
+    let (demo, prod) = quem_recebe(
+        "rede-producao",
+        "testnet = false",
+        &["real", "--confirmo-dinheiro-real"],
+        "OPERAR\n",
+    );
+    assert!(prod > 0, "a produção não foi procurada");
+    assert_eq!(demo, 0);
+}
+
+#[test]
+fn paper_le_so_da_producao() {
+    let (demo, prod) = quem_recebe("rede-paper", "", &["paper"], "");
+    assert!(prod > 0, "o paper não leu os dados de produção");
+    assert_eq!(demo, 0, "o paper procurou a demo");
+}
