@@ -1,4 +1,7 @@
-# segredos
+# segredos (nunca versionar; nunca usar git add -f nestes caminhos)
+.secret/
+**/.secret/
+*.cred
 .env
 .env.*
 !.env.example
