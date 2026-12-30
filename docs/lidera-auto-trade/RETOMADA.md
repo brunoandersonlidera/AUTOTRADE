@@ -2,6 +2,34 @@
 
 Registro para a próxima sessão. Confira o diff real antes de confiar nestas notas.
 
+## 30/12/2026 — dev: R4 completa (EM REVISÃO)
+
+**Quem**: o Claude do VS Code, em `/loop 10m` (cron da sessão, a cada 10 min).
+
+**Commits**:
+- `f93cf29` R4.D1 (`autotrade-exchange`: trait `Exchange` e `ExchangeFalsa`) e `99acd25` entrega.
+- `30d649b` R4.D2 (`autotrade-armazenamento`: SQLite, WAL e migrações) e `2c2cc7c` entrega.
+- `6f810bf` revisões R4.D1/R4.D2 (APROVADO) e STATUS do revisor.
+- `57cd918`: ajustes pedidos nas revisões (`Fill` no domínio, chaves completas, pastas
+  temporárias da CLI, SPEC-005).
+- `5c2a882` R4.D3 (emissor: `decision_id`/`client_order_id`, um envio) e `875bece` entrega.
+- `836bc45` R4.D4 (reconciliador, migração 2, comando do operador, bloqueio por símbolo) e
+  `8f09836` entrega.
+
+**Resultados**: fmt e clippy verdes; 183 testes Rust; pytest 10. Mutações de cada delta
+listadas nas entregas.
+
+**Pendências registradas**:
+- O revisor decide se a SPEC-003 ganha `EM_ENVIO → EXPIRADA/CANCELADA`.
+- Reserva (liberar e converter) na R5; CLI do operador e parâmetros do reconciliador no TOML na
+  R7; regex de futuros do `newClientOrderId` a reconferir no navegador.
+
+**Aviso**: apareceu uma pasta `.secret/` não rastreada na raiz. Não foi lida nem versionada.
+Convém pô-la no `.gitignore`.
+
+**Próxima ação**: aguardar a revisão da R4.D3 e da R4.D4. Não começar a R5 antes do APROVADO da
+R4.
+
 ## 30/12/2026 — dev: R3 (EM REVISÃO)
 
 **Quem**: o Claude do projeto fez a R3 como dev, no lugar do Claude do VS Code (o dono não queria
