@@ -1570,3 +1570,68 @@ fn base_do_dia_e_imutavel_e_recusa_dado_invalido() {
         assert!(e.contains("base do dia"), "{sql}: {e}");
     }
 }
+
+// --- isolamento por símbolo e ambiente (R5.D5) -----------------------------------------------
+
+#[test]
+fn saida_em_outro_simbolo_nao_devolve() {
+    let mut b = Banco::em_memoria().unwrap();
+    posicao(&mut b, "a", "ca", "2", "60"); // BTC/USDT
+    let eth = Simbolo::novo("ETH", "USDT").unwrap();
+    let mut n = nova("s", "cs");
+    n.simbolo = eth.clone();
+    n.qtd = d("2");
+    n.lado = LadoOrdem::Venda;
+    b.inserir_intencao("binance", &Intencao::nova(n).unwrap(), None)
+        .unwrap();
+    aberta(&mut b, "s");
+    let mut f = venda("cs", "e1", "2");
+    f.simbolo = eth;
+    assert!(b.registrar_fill(&f).unwrap());
+    assert_eq!(res(&b, "a").devolvido, Decimal::ZERO);
+    assert_eq!(
+        reservado(&b).reservado,
+        d("60"),
+        "BTC segue com 60 comprometidos"
+    );
+}
+
+#[test]
+fn saida_em_outro_ambiente_nao_devolve() {
+    let mut b = Banco::em_memoria().unwrap();
+    posicao(&mut b, "a", "ca", "2", "60"); // demo
+    let mut n = nova("s", "cs");
+    n.ambiente = Ambiente::Producao;
+    n.qtd = d("2");
+    n.lado = LadoOrdem::Venda;
+    b.inserir_intencao("binance", &Intencao::nova(n).unwrap(), None)
+        .unwrap();
+    aberta(&mut b, "s");
+    let mut f = venda("cs", "p1", "2");
+    f.ambiente = Ambiente::Producao;
+    assert!(b.registrar_fill(&f).unwrap());
+    assert_eq!(res(&b, "a").devolvido, Decimal::ZERO);
+    assert_eq!(
+        reservado(&b).reservado,
+        d("60"),
+        "a demo segue com 60 comprometidos"
+    );
+}
+
+#[test]
+fn base_do_dia_de_um_ambiente_nao_vale_para_o_outro() {
+    let mut b = Banco::em_memoria().unwrap();
+    let base_em = |b: &mut Banco, amb, capital: &str| {
+        b.base_do_dia("binance", amb, "principal", t(0), d(capital))
+            .unwrap()
+            .capital_inicio
+    };
+    assert_eq!(base_em(&mut b, Ambiente::Demo, "1000"), d("1000"));
+    assert_eq!(
+        base_em(&mut b, Ambiente::Producao, "500"),
+        d("500"),
+        "produção grava a própria base"
+    );
+    assert_eq!(base_em(&mut b, Ambiente::Demo, "1"), d("1000"));
+    assert_eq!(base_em(&mut b, Ambiente::Producao, "1"), d("500"));
+}
