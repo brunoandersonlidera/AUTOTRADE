@@ -1,0 +1,348 @@
+//! Travas de `autotrade real` e `autotrade paper` e comandos do operador, pelo binário (R7.D3).
+//!
+//! Nenhum teste chega à Binance: os endereços REST da configuração apontam para 127.0.0.1, as
+//! variáveis `BINANCE_*` são removidas e a pasta de trabalho é temporária (sem `.env`). Os
+//! testes que precisam passar das credenciais usam chaves falsas e param antes da rede.
+
+#![allow(clippy::unwrap_used)]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::str::FromStr;
+
+use autotrade_armazenamento::Banco;
+use autotrade_dominio::{
+    Ambiente, ClientOrderId, DateTime, Decimal, DecisionId, EstadoOrdem, Intencao, LadoOrdem,
+    Mercado, NovaIntencao, Simbolo, TipoOrdem, Utc,
+};
+
+struct Pasta(PathBuf);
+
+impl Drop for Pasta {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pasta(nome: &str) -> Pasta {
+    let p = std::env::temp_dir().join(format!("autotrade-vivo-{}-{nome}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    Pasta(p)
+}
+
+/// Config de teste: endereços locais (nunca a Binance) e o trecho dado.
+fn config(p: &Path, trecho: &str) -> String {
+    let caminho = p.join("autotrade.toml");
+    std::fs::write(
+        &caminho,
+        format!(
+            "{trecho}\n[binance]\nrest_producao = \"https://127.0.0.1:9\"\n\
+             rest_demo = \"https://127.0.0.2:9\"\n"
+        ),
+    )
+    .unwrap();
+    caminho.display().to_string()
+}
+
+fn autotrade(p: &Path, args: &[&str], chaves: bool, entrada: &str) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_autotrade"));
+    c.current_dir(p)
+        .args(args)
+        .env_remove("BINANCE_API_KEY")
+        .env_remove("BINANCE_API_SECRET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if chaves {
+        c.env("BINANCE_API_KEY", "chave-falsa-de-teste")
+            .env("BINANCE_API_SECRET", "segredo-falso-de-teste");
+    }
+    let mut filho = c.spawn().unwrap();
+    {
+        let mut stdin = filho.stdin.take().unwrap();
+        let _ = stdin.write_all(entrada.as_bytes());
+    }
+    filho.wait_with_output().unwrap()
+}
+
+fn texto(o: &Output) -> (String, String) {
+    (
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+const BLOQUEADO: &str = "Modo com DINHEIRO REAL bloqueado. Rode com --confirmo-dinheiro-real";
+const PERGUNTA: &str = "Digite OPERAR para continuar";
+const SEM_CHAVES: &str = "Chaves não encontradas.";
+
+#[test]
+fn real_bloqueado_sem_a_flag() {
+    let p = pasta("sem-flag");
+    let cfg = config(&p.0, "testnet = false");
+    let o = autotrade(&p.0, &["--config", &cfg, "real"], true, "OPERAR\n");
+    let (saida, erro) = texto(&o);
+    assert!(!o.status.success());
+    assert!(erro.contains(BLOQUEADO), "{erro}");
+    assert!(!saida.contains(PERGUNTA), "não pergunta: {saida}");
+    assert!(!p.0.join("estado").exists(), "nenhum banco aberto");
+}
+
+#[test]
+fn real_com_a_flag_exige_digitar_operar() {
+    for resposta in ["", "nao\n", "operar\n", "OPERAR JA\n"] {
+        let p = pasta("resposta");
+        let cfg = config(&p.0, "testnet = false");
+        let o = autotrade(
+            &p.0,
+            &["--config", &cfg, "real", "--confirmo-dinheiro-real"],
+            true,
+            resposta,
+        );
+        let (saida, erro) = texto(&o);
+        assert!(!o.status.success(), "{resposta:?}");
+        assert!(saida.contains(PERGUNTA), "{resposta:?}: {saida}");
+        assert!(erro.contains("Cancelado."), "{resposta:?}: {erro}");
+        assert!(!p.0.join("estado").exists());
+    }
+}
+
+#[test]
+fn real_confirmado_sem_chaves_para_antes_da_rede() {
+    let p = pasta("sem-chaves");
+    let cfg = config(&p.0, "testnet = false");
+    let o = autotrade(
+        &p.0,
+        &["--config", &cfg, "real", "--confirmo-dinheiro-real"],
+        false,
+        "OPERAR\n",
+    );
+    let (_, erro) = texto(&o);
+    assert!(!o.status.success());
+    assert!(erro.contains(SEM_CHAVES), "{erro}");
+    assert!(!p.0.join("estado").exists());
+}
+
+#[test]
+fn demo_e_o_padrao_e_nao_pergunta() {
+    let p = pasta("demo");
+    // Sem `testnet` no arquivo: o padrão é a conta demo.
+    let cfg = config(&p.0, "");
+    let o = autotrade(&p.0, &["--config", &cfg, "real"], false, "");
+    let (saida, erro) = texto(&o);
+    assert!(!o.status.success());
+    assert!(!saida.contains(PERGUNTA), "{saida}");
+    assert!(!erro.contains(BLOQUEADO), "{erro}");
+    assert!(erro.contains(SEM_CHAVES), "{erro}");
+}
+
+#[test]
+fn futuros_ao_vivo_e_recusado_antes_do_banco() {
+    let p = pasta("futuros");
+    let cfg = config(&p.0, "mercado = \"futuros\"");
+    for args in [
+        vec!["--config", &cfg, "real"],
+        vec!["--config", &cfg, "paper"],
+    ] {
+        let o = autotrade(&p.0, &args, true, "");
+        let (_, erro) = texto(&o);
+        assert!(!o.status.success(), "{args:?}");
+        assert!(erro.contains("R8"), "{args:?}: {erro}");
+        assert!(!p.0.join("estado").exists(), "{args:?}");
+    }
+    // A flag da linha de comando também vale.
+    let cfg = config(&p.0, "");
+    let o = autotrade(
+        &p.0,
+        &["--config", &cfg, "--mercado", "futuros", "paper"],
+        false,
+        "",
+    );
+    assert!(texto(&o).1.contains("R8"));
+}
+
+#[test]
+fn banco_em_pasta_de_rede_e_recusado() {
+    let p = pasta("rede");
+    let cfg = config(&p.0, "");
+    let o = autotrade(
+        &p.0,
+        &[
+            "--config",
+            &cfg,
+            "real",
+            "--banco",
+            r"\\servidor\pasta\conta.db",
+        ],
+        true,
+        "",
+    );
+    let (_, erro) = texto(&o);
+    assert!(!o.status.success());
+    assert!(erro.contains("pasta de rede"), "{erro}");
+    let o = autotrade(
+        &p.0,
+        &[
+            "--config",
+            &cfg,
+            "operador",
+            "--banco",
+            "//srv/p/conta.db",
+            "pendentes",
+        ],
+        false,
+        "",
+    );
+    assert!(texto(&o).1.contains("pasta de rede"));
+}
+
+fn d(s: &str) -> Decimal {
+    Decimal::from_str(s).unwrap()
+}
+
+fn t(seg: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(1_767_000_000 + seg, 0).unwrap()
+}
+
+fn did(s: &str) -> DecisionId {
+    DecisionId::novo(s).unwrap()
+}
+
+fn em_conciliacao(b: &mut Banco, dd: &str, cid: &str) {
+    let i = Intencao::nova(NovaIntencao {
+        decision_id: did(dd),
+        client_order_id: ClientOrderId::novo(cid).unwrap(),
+        ambiente: Ambiente::Demo,
+        conta: "principal".into(),
+        mercado: Mercado::Spot,
+        simbolo: Simbolo::novo("BTC", "USDT").unwrap(),
+        lado: LadoOrdem::Compra,
+        tipo: TipoOrdem::Mercado,
+        qtd: d("0.001"),
+        reduzir_apenas: false,
+        versao_politica: "1".into(),
+        criada_em: t(0),
+    })
+    .unwrap();
+    b.inserir_intencao("binance", &i, None).unwrap();
+    b.iniciar_envio(&did(dd), t(1)).unwrap();
+    b.transicionar(&did(dd), EstadoOrdem::Incerta, t(2))
+        .unwrap();
+    b.transicionar(&did(dd), EstadoOrdem::EmConciliacao, t(3))
+        .unwrap();
+}
+
+#[test]
+fn operador_lista_e_rejeita_em_conciliacao() {
+    let p = pasta("operador");
+    let cfg = config(&p.0, "");
+    let banco = p.0.join("conta.db");
+    let banco_txt = banco.display().to_string();
+    let base = [
+        "--config",
+        cfg.as_str(),
+        "operador",
+        "--banco",
+        banco_txt.as_str(),
+    ];
+    let rodar = |extra: &[&str]| {
+        let args: Vec<&str> = base.iter().copied().chain(extra.iter().copied()).collect();
+        autotrade(&p.0, &args, false, "")
+    };
+
+    // Banco que não existe não é criado pelo operador.
+    let o = rodar(&["pendentes"]);
+    assert!(!o.status.success());
+    assert!(texto(&o).1.contains("não existe"));
+    assert!(!banco.exists());
+
+    {
+        let mut b = Banco::abrir(&banco).unwrap();
+        em_conciliacao(&mut b, "d1", "c1");
+        em_conciliacao(&mut b, "d2", "c2");
+    }
+    let o = rodar(&["pendentes"]);
+    let (saida, _) = texto(&o);
+    assert!(o.status.success());
+    assert_eq!(saida.lines().count(), 2, "{saida}");
+    assert!(
+        saida.lines().any(|l| l.starts_with("d1 | binance |")),
+        "{saida}"
+    );
+    assert!(
+        saida.contains("BTCUSDT") || saida.contains("BTC/USDT"),
+        "{saida}"
+    );
+
+    // Sem autor ou motivo: o clap recusa; com texto vazio: o banco recusa.
+    let o = rodar(&["rejeitar", "--decision-id", "d1", "--autor", "dono"]);
+    assert!(!o.status.success());
+    let o = rodar(&[
+        "rejeitar",
+        "--decision-id",
+        "d1",
+        "--autor",
+        "dono",
+        "--motivo",
+        " ",
+    ]);
+    assert!(!o.status.success());
+    assert!(texto(&o).1.contains("autor ou motivo"), "{}", texto(&o).1);
+
+    let o = rodar(&[
+        "rejeitar",
+        "--decision-id",
+        "d1",
+        "--autor",
+        "dono",
+        "--motivo",
+        "conferido no site: ordem não existe",
+    ]);
+    assert!(o.status.success(), "{}", texto(&o).1);
+    // De novo: já não está em EM_CONCILIACAO.
+    let o = rodar(&[
+        "rejeitar",
+        "--decision-id",
+        "d1",
+        "--autor",
+        "dono",
+        "--motivo",
+        "x",
+    ]);
+    assert!(!o.status.success());
+    let o = rodar(&[
+        "rejeitar",
+        "--decision-id",
+        "d9",
+        "--autor",
+        "dono",
+        "--motivo",
+        "x",
+    ]);
+    assert!(!o.status.success());
+
+    let b = Banco::abrir(&banco).unwrap();
+    let estado = |x: &str| {
+        b.intencoes_nos_estados(&[EstadoOrdem::Rejeitada, EstadoOrdem::EmConciliacao])
+            .unwrap()
+            .into_iter()
+            .find(|g| g.intencao.decision_id() == &did(x))
+            .unwrap()
+            .intencao
+            .estado()
+    };
+    assert_eq!(estado("d1"), EstadoOrdem::Rejeitada);
+    assert_eq!(estado("d2"), EstadoOrdem::EmConciliacao);
+    let c = b.comandos_operador(&did("d1")).unwrap();
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].autor, "dono");
+    assert_eq!(c[0].motivo, "conferido no site: ordem não existe");
+    drop(b);
+
+    let o = rodar(&["pendentes"]);
+    let (saida, _) = texto(&o);
+    assert_eq!(saida.lines().count(), 1, "{saida}");
+    assert!(saida.starts_with("d2 |"));
+}

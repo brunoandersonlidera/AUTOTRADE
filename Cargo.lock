@@ -109,9 +109,15 @@ name = "autotrade"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "autotrade-armazenamento",
  "autotrade-backtest",
+ "autotrade-binance",
  "autotrade-dominio",
  "autotrade-estrategia",
+ "autotrade-exchange",
+ "autotrade-motor",
+ "autotrade-risco",
+ "chrono",
  "clap",
  "csv",
  "serde_json",

@@ -12,9 +12,15 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+autotrade-armazenamento.workspace = true
 autotrade-backtest.workspace = true
+autotrade-binance.workspace = true
 autotrade-dominio.workspace = true
 autotrade-estrategia.workspace = true
+autotrade-exchange.workspace = true
+autotrade-motor.workspace = true
+autotrade-risco.workspace = true
+chrono.workspace = true
 clap.workspace = true
 csv.workspace = true
 

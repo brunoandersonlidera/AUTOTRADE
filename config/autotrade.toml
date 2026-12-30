@@ -61,3 +61,15 @@ rest_producao = "https://api.binance.com"
 rest_demo = "https://demo-api.binance.com"
 # Janela, em ms, em que um pedido assinado ainda vale (padrão da Binance 5000; máximo 60000).
 recv_window_ms = 5000
+
+[reconciliacao]
+# Robô Rust (R7). Consultas inconclusivas espaçadas até uma ordem INCERTA ir para o operador.
+consultas_inconclusivas = 3
+intervalo_entre_consultas_s = 30
+espera_em_envio_s = 10            # EM_ENVIO mais novo que isto espera o próximo ciclo
+# prazo_preparada_s = 3600        # PREPARADA mais velha é descartada; ausente = 1 candle
+
+# [orcamento]
+# Máximo comprometido em entradas, por ativo de reserva (robô Rust, R7). SEM PADRÃO: o valor
+# é decisão do dono. Sem orçamento para um ativo, o robô não abre entradas que reservem nele.
+# USDT = 200

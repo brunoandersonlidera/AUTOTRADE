@@ -1,10 +1,16 @@
-//! Binário `autotrade`. Nesta versão só há `backtest` (offline, com CSV). `paper` e `real`
-//! chegam na R7, com as mesmas travas do Python.
+//! Binário `autotrade`: `backtest` (offline, com CSV), `paper` (dinheiro fictício, dados
+//! públicos), `real` (conta demo por padrão; dinheiro real só com `testnet = false`,
+//! `--confirmo-dinheiro-real` e digitando `OPERAR`) e `operador` (intenções em conciliação).
 //!
 //! ```text
 //! autotrade backtest --csv testdata/paridade/candles.csv
 //! autotrade --mercado futuros --timeframe 1h backtest --csv meus_dados.csv
+//! autotrade paper
+//! autotrade real
+//! autotrade operador pendentes --banco estado/binance-demo.db
 //! ```
+
+mod vivo;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,6 +58,58 @@ enum Comando {
         /// Onde gravar o resumo.
         #[arg(long, default_value = "logs/backtest_resultado.csv")]
         saida: PathBuf,
+    },
+    /// Robô ao vivo com dinheiro fictício: dados públicos da Binance, ordens simuladas.
+    Paper {
+        /// Banco do paper (padrão `estado/paper.db`). Disco local, nunca pasta de rede (nem
+        /// unidade mapeada); um processo por banco.
+        #[arg(long)]
+        banco: Option<PathBuf>,
+        /// Identificador da conta simulada.
+        #[arg(long, default_value = "paper")]
+        conta: String,
+        /// Para depois de N ciclos (padrão: não para).
+        #[arg(long)]
+        ciclos: Option<u64>,
+    },
+    /// Robô ao vivo na Binance. Com `testnet = true` (padrão) usa a conta demo.
+    Real {
+        /// Exigida com `testnet = false` (dinheiro real); depois é preciso digitar OPERAR.
+        #[arg(long)]
+        confirmo_dinheiro_real: bool,
+        /// Banco da conta (padrão `estado/binance-demo.db` ou `estado/binance-producao.db`).
+        /// Disco local, nunca pasta de rede (nem unidade mapeada); um processo por banco.
+        #[arg(long)]
+        banco: Option<PathBuf>,
+        /// Identificador da conta (vai em cada intenção e fill).
+        #[arg(long, default_value = "principal")]
+        conta: String,
+        /// Para depois de N ciclos (padrão: não para).
+        #[arg(long)]
+        ciclos: Option<u64>,
+    },
+    /// Comandos do operador sobre um banco (podem rodar com o robô ligado).
+    Operador {
+        /// Banco a consultar ou alterar.
+        #[arg(long)]
+        banco: PathBuf,
+        #[command(subcommand)]
+        acao: AcaoOperador,
+    },
+}
+
+#[derive(Subcommand)]
+enum AcaoOperador {
+    /// Lista as intenções em EM_CONCILIACAO (o robô não resolve sozinho).
+    Pendentes,
+    /// Rejeita uma intenção em EM_CONCILIACAO, com autor e motivo gravados.
+    Rejeitar {
+        #[arg(long)]
+        decision_id: String,
+        #[arg(long)]
+        autor: String,
+        #[arg(long)]
+        motivo: String,
     },
 }
 
@@ -198,7 +256,63 @@ fn main() -> Result<()> {
     let cfg = carregar_config(&cli)?;
     match &cli.comando {
         Comando::Backtest { csv, saida } => backtest(&cfg, csv.as_deref(), saida),
+        Comando::Paper {
+            banco,
+            conta,
+            ciclos,
+        } => vivo::paper(
+            &cfg,
+            &vivo::OpcoesVivo {
+                banco: banco.clone(),
+                conta: conta.clone(),
+                ciclos: *ciclos,
+            },
+        ),
+        Comando::Real {
+            confirmo_dinheiro_real,
+            banco,
+            conta,
+            ciclos,
+        } => vivo::real(
+            &cfg,
+            *confirmo_dinheiro_real,
+            &vivo::OpcoesVivo {
+                banco: banco.clone(),
+                conta: conta.clone(),
+                ciclos: *ciclos,
+            },
+        ),
+        Comando::Operador { banco, acao } => operador(banco, acao),
     }
+}
+
+fn operador(banco: &Path, acao: &AcaoOperador) -> Result<()> {
+    vivo::conferir_caminho_local(banco)?;
+    if !banco.exists() {
+        bail!("banco {} não existe", banco.display());
+    }
+    let mut b = autotrade_armazenamento::Banco::abrir(banco)
+        .with_context(|| format!("não foi possível abrir o banco {}", banco.display()))?;
+    match acao {
+        AcaoOperador::Pendentes => {
+            let linhas = vivo::pendentes(&b)?;
+            if linhas.is_empty() {
+                println!("Nenhuma intenção em EM_CONCILIACAO.");
+            }
+            for l in linhas {
+                println!("{l}");
+            }
+        }
+        AcaoOperador::Rejeitar {
+            decision_id,
+            autor,
+            motivo,
+        } => {
+            vivo::rejeitar(&mut b, decision_id, autor, motivo)?;
+            println!("{decision_id}: EM_CONCILIACAO → REJEITADA (autor {autor}).");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

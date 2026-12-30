@@ -1,0 +1,646 @@
+//! `autotrade paper`, `autotrade real` e `autotrade operador` (R7.D3).
+//!
+//! As travas do modo real são as de `referencia/python/main.py` (`cmd_real`), na mesma ordem:
+//!
+//! 1. `testnet = true` (padrão) usa a conta **demo**, sem pergunta.
+//! 2. `testnet = false` sem `--confirmo-dinheiro-real`: bloqueado.
+//! 3. Com a flag: é preciso digitar `OPERAR`; qualquer outra resposta (ou entrada fechada)
+//!    cancela.
+//! 4. Sem chaves (`BINANCE_API_KEY`/`BINANCE_API_SECRET` no ambiente ou no `.env` da pasta
+//!    atual): erro, antes de qualquer chamada de rede.
+//!
+//! Só depois disso o banco é aberto e travado (um processo por banco, SPEC-003 R16) e a rede é
+//! usada. O `paper` usa só dados públicos (nenhuma chave é lida) e simula as ordens com a
+//! [`CorretoraPaper`]; o saldo vem do razão gravado no banco, então sobrevive a um reinício.
+
+use std::fs::{self, File, TryLockError};
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use autotrade_armazenamento::{Banco, ComandoOperador};
+use autotrade_binance::ClienteBinance;
+use autotrade_dominio::config::Config;
+use autotrade_dominio::{Ambiente, Credenciais, DecisionId, EstadoOrdem, Mercado, Simbolo, Utc};
+use autotrade_estrategia::EmaCross;
+use autotrade_exchange::Exchange;
+use autotrade_motor::{
+    ConfigRobo, CorretoraPaper, Evento, ParametrosPaper, ParametrosReconciliacao, RelatorioCiclo,
+    Robo, VENUE_PAPER, saldos_do_razao,
+};
+use autotrade_risco::{LimitesVenue, PoliticaRisco};
+
+pub const MSG_BLOQUEADO: &str = "Modo com DINHEIRO REAL bloqueado. Rode com \
+     --confirmo-dinheiro-real (ou use testnet = true no config/autotrade.toml para a conta demo).";
+pub const PERGUNTA_OPERAR: &str =
+    "ATENÇÃO: ordens reais serão enviadas à Binance. Digite OPERAR para continuar: ";
+pub const MSG_CANCELADO: &str = "Cancelado.";
+pub const MSG_SEM_CHAVES: &str = "Chaves não encontradas. Copie .env.example para .env e \
+     preencha BINANCE_API_KEY e BINANCE_API_SECRET.";
+
+/// As travas do modo real. `perguntar` só é chamada com dinheiro real e a flag dada; recebe a
+/// pergunta e devolve a linha digitada.
+pub fn trava_real(
+    testnet: bool,
+    confirmo_dinheiro_real: bool,
+    perguntar: impl FnOnce(&str) -> std::io::Result<String>,
+) -> Result<Ambiente> {
+    if testnet {
+        return Ok(Ambiente::Demo);
+    }
+    if !confirmo_dinheiro_real {
+        bail!(MSG_BLOQUEADO);
+    }
+    // Entrada fechada ou ilegível = não digitou OPERAR.
+    let resposta = perguntar(PERGUNTA_OPERAR).unwrap_or_default();
+    if resposta.trim() != "OPERAR" {
+        bail!(MSG_CANCELADO);
+    }
+    Ok(Ambiente::Producao)
+}
+
+/// Pergunta no terminal e lê uma linha da entrada padrão.
+pub fn perguntar_no_terminal(pergunta: &str) -> std::io::Result<String> {
+    use std::io::Write;
+    let mut saida = std::io::stdout();
+    saida.write_all(pergunta.as_bytes())?;
+    saida.flush()?;
+    let mut linha = String::new();
+    std::io::stdin().lock().read_line(&mut linha)?;
+    Ok(linha)
+}
+
+/// Credenciais do ambiente ou do texto do `.env`, sem nunca mostrá-las.
+pub fn credenciais(texto_dotenv: Option<&str>) -> Result<Credenciais> {
+    Credenciais::de_ambiente_e_dotenv(|k| std::env::var(k).ok(), texto_dotenv)
+        .context(MSG_SEM_CHAVES)
+}
+
+/// Banco aberto com a trava do processo. Enquanto existir, outro `autotrade` não abre o mesmo
+/// banco para operar (SPEC-003 R16: a exclusão mútua por símbolo vale por banco).
+pub struct BancoTravado {
+    pub banco: Banco,
+    _trava: File,
+}
+
+/// Caminho de rede (UNC) recusado: SQLite em WAL não é seguro em pasta compartilhada. Uma
+/// unidade de rede mapeada com letra (ex.: `J:`) não é detectável aqui sem a API do Windows:
+/// a regra vale para ela também (ver a entrega R7.D3).
+pub fn conferir_caminho_local(caminho: &Path) -> Result<()> {
+    let texto = caminho.to_string_lossy();
+    let unc = texto.starts_with(r"\\") || texto.starts_with("//");
+    let longo_local = texto.starts_with(r"\\?\") && !texto.starts_with(r"\\?\UNC\");
+    if unc && !longo_local {
+        bail!(
+            "o banco {} está numa pasta de rede; use um disco local (SQLite em WAL não é seguro \
+             em compartilhamento)",
+            caminho.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn abrir_travado(caminho: &Path) -> Result<BancoTravado> {
+    conferir_caminho_local(caminho)?;
+    if let Some(pasta) = caminho.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(pasta)
+            .with_context(|| format!("não foi possível criar {}", pasta.display()))?;
+    }
+    let mut nome = caminho.as_os_str().to_owned();
+    nome.push(".trava");
+    let trava_em = PathBuf::from(nome);
+    let trava = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&trava_em)
+        .with_context(|| format!("não foi possível abrir {}", trava_em.display()))?;
+    match trava.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => bail!(
+            "outro processo do autotrade já usa o banco {}; só um processo por banco",
+            caminho.display()
+        ),
+        Err(TryLockError::Error(e)) => {
+            return Err(e)
+                .with_context(|| format!("não foi possível travar {}", trava_em.display()));
+        }
+    }
+    let banco = Banco::abrir(caminho)
+        .with_context(|| format!("não foi possível abrir o banco {}", caminho.display()))?;
+    Ok(BancoTravado {
+        banco,
+        _trava: trava,
+    })
+}
+
+/// Versão da política: FNV-1a de `[risco]` e `[orcamento]`, para a auditoria distinguir as
+/// aprovações dadas com limites diferentes.
+pub fn versao_politica(cfg: &Config) -> u32 {
+    let texto = format!("{:?}|{:?}", cfg.risco, cfg.orcamento);
+    let mut h: u32 = 0x811c_9dc5;
+    for b in texto.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Configuração do laço para a `venue`. Só spot: futuros ao vivo chegam na R8.
+pub fn config_robo(
+    cfg: &Config,
+    venue: &str,
+    ambiente: Ambiente,
+    conta: &str,
+    pares: Vec<Simbolo>,
+) -> Result<ConfigRobo> {
+    if cfg.mercado != Mercado::Spot {
+        bail!("mercado futuros ao vivo chega na R8; use mercado = \"spot\" (ou --mercado spot)");
+    }
+    let mut limites = LimitesVenue::da_config(&cfg.risco)?;
+    for (ativo, valor) in &cfg.orcamento {
+        limites = limites.com_orcamento(ativo.clone(), *valor)?;
+    }
+    let r = &cfg.reconciliacao;
+    let prazo = r.prazo_preparada_s.unwrap_or(cfg.timeframe.segundos());
+    Ok(ConfigRobo {
+        venue: venue.to_owned(),
+        ambiente,
+        conta: conta.to_owned(),
+        pares,
+        moeda_cotacao: cfg.moeda_cotacao.clone(),
+        timeframe: cfg.timeframe,
+        estrategia: EmaCross::de_config(&cfg.estrategia)?,
+        risco: cfg.risco.clone(),
+        politica: PoliticaRisco::nova(versao_politica(cfg)).com_venue(venue, limites),
+        reconciliacao: ParametrosReconciliacao {
+            consultas_inconclusivas: r.consultas_inconclusivas,
+            intervalo_entre_consultas: Duration::from_secs(u64::from(
+                r.intervalo_entre_consultas_s,
+            )),
+            espera_em_envio: Duration::from_secs(u64::from(r.espera_em_envio_s)),
+        },
+        prazo_preparada: chrono::Duration::seconds(i64::from(prazo)),
+    })
+}
+
+/// Aviso quando não há orçamento para a moeda de cotação: o robô roda, faz saídas e stops, mas
+/// não abre entradas (P2: limite obrigatório faltando bloqueia o aumento de exposição).
+pub fn aviso_orcamento(cfg: &Config) -> Option<String> {
+    (!cfg.orcamento.contains_key(&cfg.moeda_cotacao)).then(|| {
+        format!(
+            "AVISO: sem [orcamento] para {}; o robô não abrirá entradas (só saídas e stops). \
+             O valor é decisão do dono.",
+            cfg.moeda_cotacao
+        )
+    })
+}
+
+/// A corretora simulada do `paper`, com o saldo do razão já gravado neste banco.
+pub fn corretora_paper<D: Exchange>(
+    cfg: &Config,
+    banco: &Banco,
+    dados: D,
+    conta: &str,
+) -> Result<CorretoraPaper<D>> {
+    let saldos = saldos_do_razao(
+        banco,
+        Ambiente::Demo,
+        conta,
+        &cfg.moeda_cotacao,
+        cfg.paper.capital_inicial,
+    )?;
+    Ok(CorretoraPaper::nova(
+        dados,
+        ParametrosPaper {
+            ambiente: Ambiente::Demo,
+            conta: conta.to_owned(),
+            taxa_pct: cfg.custos.taxa_spot_pct,
+            slippage_pct: cfg.custos.slippage_pct,
+        },
+        saldos,
+    )?)
+}
+
+/// Uma linha por evento do ciclo (nada de chave, assinatura ou cabeçalho).
+pub fn resumo_ciclo(rel: &RelatorioCiclo) -> Vec<String> {
+    let mut v = Vec::new();
+    let r = &rel.reconciliacao;
+    if !r.itens.is_empty() || r.fills_novos > 0 || r.interrompido {
+        v.push(format!(
+            "reconciliação: {} intenções, {} fills novos{}",
+            r.itens.len(),
+            r.fills_novos,
+            if r.interrompido {
+                ", interrompida por limite de taxa"
+            } else {
+                ""
+            }
+        ));
+    }
+    let a = &rel.acompanhamento;
+    if !a.itens.is_empty() || a.fills_novos > 0 || a.interrompido {
+        v.push(format!(
+            "acompanhamento: {} ordens, {} fills novos{}",
+            a.itens.len(),
+            a.fills_novos,
+            if a.interrompido {
+                ", interrompido por limite de taxa"
+            } else {
+                ""
+            }
+        ));
+    }
+    for d in &rel.descartadas {
+        v.push(format!("PREPARADA descartada: {}", d.como_str()));
+    }
+    for e in &rel.eventos {
+        v.push(match e {
+            Evento::Saida {
+                simbolo,
+                motivo,
+                preco,
+                qtd,
+                resultado,
+            } => format!("{simbolo}: saída ({motivo:?}) {qtd} a {preco}: {resultado:?}"),
+            Evento::Entrada {
+                simbolo,
+                preco,
+                qtd,
+                protecao,
+                resultado,
+            } => format!(
+                "{simbolo}: entrada {qtd} a {preco}, stop {}{}: {resultado:?}",
+                protecao.stop,
+                protecao
+                    .alvo
+                    .map(|a| format!(", alvo {a}"))
+                    .unwrap_or_default()
+            ),
+            Evento::Ignorado { simbolo, motivo } => format!("{simbolo}: {motivo}"),
+        });
+    }
+    v
+}
+
+/// Roda `ciclos` ciclos (ou para sempre), com `intervalo` entre eles. Erro num ciclo é mostrado
+/// e o laço segue, como em `robo.py`: o ciclo é idempotente (mesmo candle, mesmos ids).
+pub fn rodar(robo: &mut Robo<'_>, ciclos: Option<u64>, intervalo: Duration) {
+    let mut feitos: u64 = 0;
+    loop {
+        match robo.ciclo(Utc::now()) {
+            Ok(rel) => {
+                for l in resumo_ciclo(&rel) {
+                    println!("{l}");
+                }
+            }
+            Err(e) => eprintln!("erro no ciclo: {e}"),
+        }
+        feitos += 1;
+        if ciclos.is_some_and(|n| feitos >= n) {
+            break;
+        }
+        std::thread::sleep(intervalo);
+    }
+}
+
+pub struct OpcoesVivo {
+    pub banco: Option<PathBuf>,
+    pub conta: String,
+    pub ciclos: Option<u64>,
+}
+
+pub fn paper(cfg: &Config, o: &OpcoesVivo) -> Result<()> {
+    let caminho = o
+        .banco
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("estado/paper.db"));
+    // Mercado e parâmetros conferidos antes do banco e da rede.
+    config_robo(cfg, VENUE_PAPER, Ambiente::Demo, &o.conta, Vec::new())?;
+    let mut b = abrir_travado(&caminho)?;
+    // Só dados públicos de produção; nenhuma chave é lida.
+    let dados = ClienteBinance::para_ambiente(&cfg.binance, Ambiente::Producao)?;
+    let pares = dados.selecionar_pares(
+        &cfg.pares,
+        &cfg.moeda_cotacao,
+        usize::try_from(cfg.auto_top_n)?,
+    )?;
+    let corretora = corretora_paper(cfg, &b.banco, dados, &o.conta)?;
+    let config = config_robo(cfg, VENUE_PAPER, Ambiente::Demo, &o.conta, pares)?;
+    if let Some(a) = aviso_orcamento(cfg) {
+        eprintln!("{a}");
+    }
+    println!(
+        "Paper (dinheiro fictício) | {} pares | banco {}",
+        config.pares.len(),
+        caminho.display()
+    );
+    let mut robo = Robo::novo(config, &mut b.banco, &corretora)?;
+    rodar(
+        &mut robo,
+        o.ciclos,
+        Duration::from_secs(u64::from(cfg.paper.intervalo_segundos)),
+    );
+    Ok(())
+}
+
+/// Banco padrão do modo `real`: demo e produção nunca dividem banco.
+pub fn banco_real_padrao(ambiente: Ambiente) -> PathBuf {
+    match ambiente {
+        Ambiente::Demo => PathBuf::from("estado/binance-demo.db"),
+        Ambiente::Producao => PathBuf::from("estado/binance-producao.db"),
+    }
+}
+
+pub fn real(cfg: &Config, confirmo_dinheiro_real: bool, o: &OpcoesVivo) -> Result<()> {
+    let ambiente = trava_real(cfg.testnet, confirmo_dinheiro_real, perguntar_no_terminal)?;
+    // O binário lê o `.env` da pasta atual; o conteúdo nunca é mostrado.
+    let dotenv = fs::read_to_string(".env").ok();
+    let cred = credenciais(dotenv.as_deref())?;
+    // Mercado e caminho são conferidos antes da rede.
+    config_robo(
+        cfg,
+        autotrade_binance::VENUE,
+        ambiente,
+        &o.conta,
+        Vec::new(),
+    )?;
+    let caminho = o
+        .banco
+        .clone()
+        .unwrap_or_else(|| banco_real_padrao(ambiente));
+    let mut b = abrir_travado(&caminho)?;
+    let cliente = ClienteBinance::para_ambiente(&cfg.binance, ambiente)?
+        .com_credenciais(cred, o.conta.clone());
+    let pares = cliente.selecionar_pares(
+        &cfg.pares,
+        &cfg.moeda_cotacao,
+        usize::try_from(cfg.auto_top_n)?,
+    )?;
+    let config = config_robo(cfg, autotrade_binance::VENUE, ambiente, &o.conta, pares)?;
+    if let Some(a) = aviso_orcamento(cfg) {
+        eprintln!("{a}");
+    }
+    eprintln!(
+        "Modo {} ativo | {} pares | banco {}",
+        match ambiente {
+            Ambiente::Demo => "DEMO (dinheiro fictício)",
+            Ambiente::Producao => "REAL",
+        },
+        config.pares.len(),
+        caminho.display()
+    );
+    let mut robo = Robo::novo(config, &mut b.banco, &cliente)?;
+    rodar(
+        &mut robo,
+        o.ciclos,
+        Duration::from_secs(u64::from(cfg.paper.intervalo_segundos)),
+    );
+    Ok(())
+}
+
+/// Intenções em `EM_CONCILIACAO`, uma por linha.
+pub fn pendentes(banco: &Banco) -> Result<Vec<String>> {
+    Ok(banco
+        .intencoes_nos_estados(&[EstadoOrdem::EmConciliacao])?
+        .iter()
+        .map(|g| {
+            let i = &g.intencao;
+            format!(
+                "{} | {} | {} | {} | {} | {} {:?} {} | desde {}",
+                i.decision_id().como_str(),
+                g.venue,
+                i.ambiente(),
+                i.conta(),
+                i.mercado(),
+                i.simbolo(),
+                i.lado(),
+                i.qtd(),
+                g.atualizada_em.to_rfc3339()
+            )
+        })
+        .collect())
+}
+
+/// `EM_CONCILIACAO → REJEITADA` com autor e motivo gravados (SPEC-003 R13). Não trava o banco:
+/// o robô pode estar rodando; a transação do banco confere o estado.
+pub fn rejeitar(banco: &mut Banco, decision_id: &str, autor: &str, motivo: &str) -> Result<()> {
+    let d = DecisionId::novo(decision_id)?;
+    banco.rejeitar_por_operador(
+        &d,
+        &ComandoOperador {
+            autor: autor.to_owned(),
+            motivo: motivo.to_owned(),
+        },
+        Utc::now(),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use std::cell::Cell;
+    use std::str::FromStr;
+
+    use autotrade_dominio::Decimal;
+    use autotrade_exchange::ExchangeFalsa;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn demo_nao_pergunta_nada() {
+        let perguntou = Cell::new(false);
+        for flag in [false, true] {
+            let a = trava_real(true, flag, |_| {
+                perguntou.set(true);
+                Ok("OPERAR".into())
+            })
+            .unwrap();
+            assert_eq!(a, Ambiente::Demo);
+        }
+        assert!(!perguntou.get());
+    }
+
+    #[test]
+    fn dinheiro_real_sem_flag_bloqueia_sem_perguntar() {
+        let perguntou = Cell::new(false);
+        let e = trava_real(false, false, |_| {
+            perguntou.set(true);
+            Ok("OPERAR".into())
+        })
+        .unwrap_err();
+        assert_eq!(e.to_string(), MSG_BLOQUEADO);
+        assert!(!perguntou.get());
+    }
+
+    #[test]
+    fn dinheiro_real_exige_digitar_operar() {
+        let pergunta = std::cell::RefCell::new(String::new());
+        let a = trava_real(false, true, |p| {
+            *pergunta.borrow_mut() = p.to_owned();
+            Ok("  OPERAR\r\n".into())
+        })
+        .unwrap();
+        assert_eq!(a, Ambiente::Producao);
+        assert_eq!(*pergunta.borrow(), PERGUNTA_OPERAR);
+        for r in ["", "operar", "OPERAR AGORA", "sim", "\n"] {
+            let e = trava_real(false, true, |_| Ok(r.to_owned())).unwrap_err();
+            assert_eq!(e.to_string(), MSG_CANCELADO, "{r:?}");
+        }
+        let e = trava_real(false, true, |_| {
+            Err(std::io::Error::other("entrada fechada"))
+        })
+        .unwrap_err();
+        assert_eq!(e.to_string(), MSG_CANCELADO);
+    }
+
+    #[test]
+    fn caminho_de_rede_e_recusado() {
+        for c in [
+            r"\\servidor\pasta\b.db",
+            "//servidor/pasta/b.db",
+            r"\\?\UNC\srv\p\b.db",
+        ] {
+            let e = conferir_caminho_local(Path::new(c)).unwrap_err();
+            assert!(e.to_string().contains("pasta de rede"), "{c}: {e}");
+        }
+        for c in ["estado/b.db", r"D:\x\b.db", r"\\?\D:\x\b.db", "b.db"] {
+            conferir_caminho_local(Path::new(c)).unwrap();
+        }
+    }
+
+    struct Pasta(PathBuf);
+    impl Drop for Pasta {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn pasta(nome: &str) -> Pasta {
+        let p = std::env::temp_dir().join(format!("autotrade-cli-{}-{nome}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        Pasta(p)
+    }
+
+    #[test]
+    fn um_processo_por_banco() {
+        let p = pasta("trava");
+        let caminho = p.0.join("sub").join("conta.db");
+        let primeiro = abrir_travado(&caminho).unwrap();
+        let e = abrir_travado(&caminho).err().unwrap();
+        assert!(e.to_string().contains("só um processo por banco"), "{e}");
+        // Outro banco na mesma pasta não é afetado.
+        let outro = abrir_travado(&p.0.join("sub").join("outra.db")).unwrap();
+        drop(primeiro);
+        let de_novo = abrir_travado(&caminho).unwrap();
+        drop((outro, de_novo));
+    }
+
+    fn cfg(texto: &str) -> Config {
+        let c = Config::de_toml(texto).unwrap();
+        c.validar().unwrap();
+        c
+    }
+
+    fn btc() -> Simbolo {
+        Simbolo::novo("BTC", "USDT").unwrap()
+    }
+
+    #[test]
+    fn config_do_robo_vem_do_arquivo() {
+        let c = cfg("timeframe = \"15m\"\n[orcamento]\nUSDT = 200\n\
+                     [reconciliacao]\nconsultas_inconclusivas = 4\nintervalo_entre_consultas_s = 7\n\
+                     espera_em_envio_s = 2");
+        let r = config_robo(&c, "binance", Ambiente::Demo, "principal", vec![btc()]).unwrap();
+        assert_eq!(r.venue, "binance");
+        assert_eq!(r.conta, "principal");
+        assert_eq!(r.pares, vec![btc()]);
+        assert_eq!(r.moeda_cotacao, "USDT");
+        assert_eq!(r.prazo_preparada, chrono::Duration::minutes(15), "1 candle");
+        assert_eq!(r.reconciliacao.consultas_inconclusivas, 4);
+        assert_eq!(
+            r.reconciliacao.intervalo_entre_consultas,
+            Duration::from_secs(7)
+        );
+        assert_eq!(r.reconciliacao.espera_em_envio, Duration::from_secs(2));
+        let l = r.politica.limites("binance").unwrap();
+        assert_eq!(l.orcamento("USDT"), Some(d("200")));
+        assert_eq!(l.max_posicoes_abertas(), c.risco.max_posicoes_abertas);
+        assert_eq!(l.perda_diaria_max_pct(), c.risco.perda_diaria_max_pct);
+        assert!(r.politica.limites("paper").is_none());
+        assert_eq!(r.politica.versao(), versao_politica(&c));
+        assert_eq!(r.risco, c.risco);
+
+        let c2 = cfg("[reconciliacao]\nprazo_preparada_s = 90");
+        let r2 = config_robo(&c2, "x", Ambiente::Demo, "c", vec![]).unwrap();
+        assert_eq!(r2.prazo_preparada, chrono::Duration::seconds(90));
+        assert!(
+            r2.politica
+                .limites("x")
+                .unwrap()
+                .orcamento("USDT")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn futuros_ao_vivo_e_recusado() {
+        let c = cfg("mercado = \"futuros\"");
+        let e = config_robo(&c, "binance", Ambiente::Demo, "c", vec![]).unwrap_err();
+        assert!(e.to_string().contains("R8"), "{e}");
+    }
+
+    #[test]
+    fn versao_muda_com_risco_e_orcamento() {
+        let base = versao_politica(&cfg(""));
+        assert_eq!(base, versao_politica(&cfg("")));
+        assert_ne!(base, versao_politica(&cfg("[orcamento]\nUSDT = 200")));
+        assert_ne!(
+            versao_politica(&cfg("[orcamento]\nUSDT = 200")),
+            versao_politica(&cfg("[orcamento]\nUSDT = 201"))
+        );
+        assert_ne!(
+            base,
+            versao_politica(&cfg("[risco]\nmax_posicoes_abertas = 4"))
+        );
+        assert_eq!(
+            base,
+            versao_politica(&cfg("[reconciliacao]\nespera_em_envio_s = 1")),
+            "só risco e orçamento"
+        );
+    }
+
+    #[test]
+    fn aviso_sem_orcamento_da_moeda() {
+        assert!(aviso_orcamento(&cfg("")).unwrap().contains("USDT"));
+        assert!(aviso_orcamento(&cfg("[orcamento]\nBTC = 1")).is_some());
+        assert!(aviso_orcamento(&cfg("[orcamento]\nUSDT = 0")).is_none());
+    }
+
+    #[test]
+    fn paper_comeca_com_o_capital_da_config() {
+        let p = pasta("paper");
+        let b = abrir_travado(&p.0.join("paper.db")).unwrap();
+        let c = cfg("[paper]\ncapital_inicial = 750\n[custos]\ntaxa_spot_pct = 0.2");
+        let corretora = corretora_paper(&c, &b.banco, ExchangeFalsa::nova(), "paper").unwrap();
+        let saldos = corretora.saldos().unwrap();
+        let usdt: Vec<_> = saldos.iter().filter(|s| s.ativo == "USDT").collect();
+        assert_eq!(usdt.len(), 1);
+        assert_eq!(usdt[0].livre, d("750"));
+    }
+
+    #[test]
+    fn banco_padrao_separa_demo_e_producao() {
+        assert_ne!(
+            banco_real_padrao(Ambiente::Demo),
+            banco_real_padrao(Ambiente::Producao)
+        );
+        assert_ne!(
+            banco_real_padrao(Ambiente::Demo),
+            PathBuf::from("estado/paper.db")
+        );
+    }
+}

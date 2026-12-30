@@ -6,6 +6,7 @@
 //! [`crate::Credenciais`]); campo desconhecido no TOML é erro, e a mensagem de erro não
 //! reproduz o trecho do arquivo.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use rust_decimal::Decimal;
@@ -231,6 +232,33 @@ impl Default for ConfigPaper {
     }
 }
 
+/// Parâmetros do reconciliador e do descarte de `PREPARADA` velha (R7.D3). Não existem no
+/// Python; os padrões são os da R4.D4.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConfigReconciliacao {
+    /// Consultas inconclusivas espaçadas até `INCERTA` virar `EM_CONCILIACAO`.
+    pub consultas_inconclusivas: u32,
+    /// Distância mínima, em segundos, entre duas consultas inconclusivas para as duas contarem.
+    pub intervalo_entre_consultas_s: u32,
+    /// `EM_ENVIO` mais novo que isto (segundos) fica para o próximo ciclo.
+    pub espera_em_envio_s: u32,
+    /// `PREPARADA` mais velha que isto (segundos) é descartada (SPEC-003 R17). Ausente = a
+    /// duração de um candle do `timeframe`.
+    pub prazo_preparada_s: Option<u32>,
+}
+
+impl Default for ConfigReconciliacao {
+    fn default() -> Self {
+        ConfigReconciliacao {
+            consultas_inconclusivas: 3,
+            intervalo_entre_consultas_s: 30,
+            espera_em_envio_s: 10,
+            prazo_preparada_s: None,
+        }
+    }
+}
+
 /// Endereços REST da Binance Spot por ambiente e janela de recepção dos pedidos assinados.
 /// Não existe no `config.yaml` da referência (o ccxt escolhia sozinho). Valores da
 /// documentação oficial conferida em 30/12/2026: produção `https://api.binance.com`, conta
@@ -315,6 +343,12 @@ pub struct Config {
     /// `true` = conta demo/testnet. Padrão do projeto; não mudar o default.
     pub testnet: bool,
     pub binance: ConfigBinance,
+    /// Orçamento por ativo (SPEC-002 P7): o máximo comprometido em entradas, por ativo de
+    /// reserva. **Sem padrão**: o valor é decisão do dono. Ativo sem orçamento = nenhuma
+    /// entrada que reserve nele (a política recusa).
+    #[serde(deserialize_with = "decimal_toml::mapa")]
+    pub orcamento: BTreeMap<String, Decimal>,
+    pub reconciliacao: ConfigReconciliacao,
 }
 
 impl Default for Config {
@@ -336,6 +370,8 @@ impl Default for Config {
             paper: ConfigPaper::default(),
             testnet: true,
             binance: ConfigBinance::default(),
+            orcamento: BTreeMap::new(),
+            reconciliacao: ConfigReconciliacao::default(),
         }
     }
 }
@@ -452,6 +488,28 @@ impl Config {
         Simbolo::novo("X", &self.moeda_cotacao)
             .map_err(|_| erro(format!("moeda_cotacao inválida: {:?}", self.moeda_cotacao)))?;
         self.binance.validar()?;
+        for (ativo, valor) in &self.orcamento {
+            let ok = !ativo.is_empty()
+                && ativo
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+            if !ok {
+                return Err(erro(format!("orcamento: ativo inválido {ativo:?}")));
+            }
+            if *valor < Decimal::ZERO {
+                return Err(erro(format!("orcamento de {ativo} negativo: {valor}")));
+            }
+        }
+        let r = &self.reconciliacao;
+        if r.consultas_inconclusivas == 0
+            || r.intervalo_entre_consultas_s == 0
+            || r.prazo_preparada_s == Some(0)
+        {
+            return Err(erro(
+                "reconciliacao: consultas_inconclusivas, intervalo_entre_consultas_s e \
+                 prazo_preparada_s devem ser maiores que zero",
+            ));
+        }
         Ok(())
     }
 
@@ -523,6 +581,22 @@ mod decimal_toml {
 
     pub fn opcional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Decimal>, D::Error> {
         d.deserialize_any(V).map(Some)
+    }
+
+    struct Dec(Decimal);
+
+    impl<'de> serde::Deserialize<'de> for Dec {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(V).map(Dec)
+        }
+    }
+
+    /// Tabela `ativo = número` (ex.: `[orcamento]`).
+    pub fn mapa<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<std::collections::BTreeMap<String, Decimal>, D::Error> {
+        let m: std::collections::BTreeMap<String, Dec> = serde::Deserialize::deserialize(d)?;
+        Ok(m.into_iter().map(|(k, v)| (k, v.0)).collect())
     }
 }
 
@@ -834,5 +908,62 @@ mod testes {
             assert!(e.to_string().contains("binance."), "{t}: {e}");
         }
         assert!(com("[binance]\nrecv_window_ms = 1").is_ok());
+    }
+
+    #[test]
+    fn orcamento_sem_padrao_e_conferido() {
+        assert!(
+            Config::default().orcamento.is_empty(),
+            "sem valor inventado"
+        );
+        let c = com("[orcamento]\nUSDT = 200\nBTC = 0.01\nETH = \"0.5\"").unwrap();
+        let esperado: BTreeMap<String, Decimal> = [
+            ("USDT".to_owned(), d("200")),
+            ("BTC".to_owned(), d("0.01")),
+            ("ETH".to_owned(), d("0.5")),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(c.orcamento, esperado);
+        assert!(
+            com("[orcamento]\nUSDT = 0").is_ok(),
+            "zero = nada a comprometer"
+        );
+        for t in [
+            "[orcamento]\nUSDT = -1",
+            "[orcamento]\nusdt = 1",
+            "[orcamento]\n\"\" = 1",
+            "[orcamento]\n\"US-DT\" = 1",
+        ] {
+            let e = com(t).unwrap_err();
+            assert!(e.to_string().contains("orcamento"), "{t}: {e}");
+        }
+        assert!(com("[orcamento]\nUSDT = \"x\"").is_err());
+    }
+
+    #[test]
+    fn reconciliacao_tem_padroes_e_recusa_zero() {
+        let r = Config::default().reconciliacao;
+        assert_eq!(
+            (
+                r.consultas_inconclusivas,
+                r.intervalo_entre_consultas_s,
+                r.espera_em_envio_s,
+                r.prazo_preparada_s
+            ),
+            (3, 30, 10, None)
+        );
+        let c = com("[reconciliacao]\nespera_em_envio_s = 0\nprazo_preparada_s = 600").unwrap();
+        assert_eq!(c.reconciliacao.espera_em_envio_s, 0);
+        assert_eq!(c.reconciliacao.prazo_preparada_s, Some(600));
+        for t in [
+            "[reconciliacao]\nconsultas_inconclusivas = 0",
+            "[reconciliacao]\nintervalo_entre_consultas_s = 0",
+            "[reconciliacao]\nprazo_preparada_s = 0",
+        ] {
+            let e = com(t).unwrap_err();
+            assert!(e.to_string().contains("reconciliacao"), "{t}: {e}");
+        }
+        assert!(com("[reconciliacao]\nxyz = 1").is_err());
     }
 }
