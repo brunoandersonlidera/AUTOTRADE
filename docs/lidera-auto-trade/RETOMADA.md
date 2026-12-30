@@ -2,6 +2,24 @@
 
 Registro para a próxima sessão. Confira o diff real antes de confiar nestas notas.
 
+## 30/12/2026 — dev: R3 (EM REVISÃO)
+
+**Quem**: o Claude do projeto fez a R3 como dev, no lugar do Claude do VS Code (o dono não queria
+mais copiar e colar). O do VS Code não tinha começado.
+
+**Commits**: `bbcfa64` revisão R2.D3 e README/STATUS do revisor · `00c318a` R3.D1
+(`autotrade-backtest` em `Decimal`; `tamanho_posicao` e `precos_saida` no `autotrade-risco`;
+testes obrigatórios de stop e alvo no mesmo candle e alvo no gap) · `0e4cef2` R3.D2 (leitor de CSV
+e paridade com os quatro `backtest_*.json`: operações idênticas, erro < 1e-13) · `7cf1e3e` R3.D3
+(`autotrade backtest --csv`, grava `logs/backtest_resultado.csv` igual ao Python).
+
+**Resultados**: fmt/clippy verdes; 101 testes Rust; pytest 10.
+
+**Pendências registradas**: download de candles (`backtest` sem `--csv`, `--pares`, `--dias`) na
+R6; `paper`/`real` na R7; R13 no começo da R4; `zeroize` na R6.
+
+**Próxima ação**: aguardar a revisão da R3. Não começar a R4 antes do APROVADO.
+
 ## 30/12/2026 — dev: R2 (EM REVISÃO)
 
 **Contexto**: publicado no GitHub (público, MIT) em `bffdc7e`, por HTTPS; e-mail de autor é o
