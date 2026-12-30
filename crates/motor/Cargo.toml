@@ -18,4 +18,5 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+autotrade-risco.workspace = true
 chrono.workspace = true

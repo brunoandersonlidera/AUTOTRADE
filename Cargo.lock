@@ -167,6 +167,7 @@ dependencies = [
  "autotrade-armazenamento",
  "autotrade-dominio",
  "autotrade-exchange",
+ "autotrade-risco",
  "chrono",
  "sha2",
  "thiserror",

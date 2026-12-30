@@ -49,9 +49,29 @@ No primeiro ciclo de cada dia UTC grava-se `capital_inicio_dia`. Se o capital ca
 `capital_inicio_dia × (1 − perda_diaria_max_pct)`, novas entradas são ignoradas até o dia seguinte.
 Saídas e stops continuam.
 
-## Lacunas conhecidas
+## Lacunas conhecidas (referência Python)
 
 - Não há reserva de orçamento entre pares: o tamanho usa o capital total, então várias entradas no
   mesmo ciclo somam exposição até `max_posicoes_abertas × teto`.
 - Valores em `float`, não em decimal exato.
 - Sem política versionada nem bloqueio por falta de limite (previsto no guia, Marco A).
+
+## Na versão em Rust (R5, em revisão)
+
+As lacunas acima estão fechadas em `crates/risco` e `crates/armazenamento`, ainda sem o laço ao
+vivo (R7):
+
+- **Política versionada por venue** (`PoliticaRisco`, `LimitesVenue`): máximo de posições, perda
+  diária e orçamento por ativo. Venue sem política ou entrada sem reserva é recusada. Saídas e
+  stops sempre passam.
+- **Posições** contam as abertas e as entradas ainda sem desfecho.
+- **Perda diária** igual à de cima, no dia UTC; com o relógio voltando, a base é mantida e as
+  entradas ficam recusadas até o relógio chegar ao dia gravado.
+- **Reserva**: gravada com a intenção, na mesma transação em que a política é conferida contra o
+  que já está reservado. Duas entradas de 60 com orçamento 100 não reservam 120, nem em conexões
+  concorrentes. Cada fill converte a parte executada; o preenchimento converte o resto; rejeição,
+  cancelamento e expiração liberam o que sobrou. Sem prova do desfecho (em envio, incerta, em
+  conciliação), a reserva fica como está.
+- **Orçamento**: ainda não está no `autotrade.toml`. Sem orçamento, toda entrada é recusada. O
+  valor é decisão do dono.
+- Valores em `rust_decimal::Decimal`.
