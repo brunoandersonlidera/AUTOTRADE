@@ -16,8 +16,8 @@ use autotrade_dominio::{
 
 use crate::Exchange;
 use crate::tipos::{
-    Cursor, ErroConsulta, ErroEnvio, EstadoRemoto, Fill, OrdemRemota, PedidoOrdem, RegrasSimbolo,
-    RespostaCancelamento, RespostaOrdem, Saldo,
+    Cursor, ErroConsulta, ErroEnvio, EstadoRemoto, Fill, OrdemAbertaConta, OrdemRemota,
+    PedidoOrdem, RegrasSimbolo, RespostaCancelamento, RespostaOrdem, Saldo,
 };
 
 /// Códigos e mensagens no estilo da Binance, para os testes do motor lerem algo realista.
@@ -91,6 +91,10 @@ struct Estado {
     saldos_falhando: u32,
     consultas_limitadas: u32,
     consultas_ocultas: u32,
+    abertas_falhando: u32,
+    abertas_limitadas: u32,
+    /// Ordens abertas fora do robô (no site ou no app), vivas até `fechar_ordem_manual`.
+    ordens_manuais: Vec<OrdemAbertaConta>,
     precos: HashMap<Simbolo, Decimal>,
     regras: HashMap<Simbolo, RegrasSimbolo>,
     saldos: Vec<Saldo>,
@@ -276,6 +280,18 @@ impl ExchangeFalsa {
         self
     }
 
+    /// As próximas `n` chamadas de `ordens_abertas_da_conta` falham com `Indisponivel`.
+    pub fn falhar_ordens_abertas(&self, n: u32) -> &Self {
+        self.estado().abertas_falhando = n;
+        self
+    }
+
+    /// As próximas `n` chamadas de `ordens_abertas_da_conta` devolvem `LimiteTaxa` (60 s).
+    pub fn limitar_ordens_abertas(&self, n: u32) -> &Self {
+        self.estado().abertas_limitadas = n;
+        self
+    }
+
     /// As próximas `n` chamadas de `negocios` devolvem `LimiteTaxa` (60 s).
     pub fn limitar_negocios(&self, n: u32) -> &Self {
         self.estado().negocios_limitados = n;
@@ -408,6 +424,18 @@ impl ExchangeFalsa {
         lado: LadoOrdem,
         qtd: Decimal,
     ) -> Result<Fill, ErroEnvio> {
+        self.negocio_manual_no_mercado(simbolo, lado, qtd, Mercado::Spot)
+    }
+
+    /// Como [`ExchangeFalsa::negocio_manual`], no mercado dado (o fill de um mercado que não é
+    /// o da conta lida não deve entrar).
+    pub fn negocio_manual_no_mercado(
+        &self,
+        simbolo: &Simbolo,
+        lado: LadoOrdem,
+        qtd: Decimal,
+        mercado: Mercado,
+    ) -> Result<Fill, ErroEnvio> {
         let mut e = self.estado();
         let preco = *e
             .precos
@@ -419,7 +447,7 @@ impl ExchangeFalsa {
             venue: e.venue.clone(),
             ambiente: e.ambiente,
             conta: e.conta.clone(),
-            mercado: Mercado::Spot,
+            mercado,
             simbolo: simbolo.clone(),
             id_ordem: format!("manual-{n}"),
             client_order_id: ClientOrderId::novo(format!("web_manual{n}"))
@@ -434,6 +462,40 @@ impl ExchangeFalsa {
         };
         e.fills.push(fill.clone());
         Ok(fill)
+    }
+
+    /// Ordem aberta fora do robô (no site ou no app), com client id `web_aberta<n>`. Aparece só
+    /// em `ordens_abertas_da_conta`, como uma `LIMIT` que o robô não entende, e não executa.
+    pub fn ordem_manual_aberta(
+        &self,
+        simbolo: &Simbolo,
+        lado: LadoOrdem,
+        tipo: &str,
+        qtd: Decimal,
+        preco: Option<Decimal>,
+    ) -> OrdemAbertaConta {
+        let mut e = self.estado();
+        e.seq_ordem += 1;
+        let o = OrdemAbertaConta {
+            client_order_id: format!("web_aberta{}", e.seq_ordem),
+            id_externo: format!("o-{}", e.seq_ordem),
+            simbolo: simbolo.clone(),
+            lado,
+            tipo: tipo.to_owned(),
+            qtd,
+            qtd_executada: Decimal::ZERO,
+            preco,
+        };
+        e.ordens_manuais.push(o.clone());
+        o
+    }
+
+    /// A ordem manual aberta deixa de existir (cancelada ou executada no site).
+    pub fn fechar_ordem_manual(&self, client_order_id: &str) -> &Self {
+        self.estado()
+            .ordens_manuais
+            .retain(|o| o.client_order_id != client_order_id);
+        self
     }
 
     // --- inspeção --------------------------------------------------------------------------
@@ -546,6 +608,36 @@ impl Exchange for ExchangeFalsa {
             .filter(|o| &o.simbolo == simbolo && o.estado.viva())
             .cloned()
             .collect())
+    }
+
+    fn ordens_abertas_da_conta(
+        &self,
+        simbolo: &Simbolo,
+    ) -> Result<Vec<OrdemAbertaConta>, ErroConsulta> {
+        let mut e = self.estado();
+        e.contar(Metodo::OrdensAbertas);
+        if e.abertas_limitadas > 0 {
+            e.abertas_limitadas -= 1;
+            return Err(ErroConsulta::LimiteTaxa {
+                tentar_apos: Duration::from_secs(60),
+            });
+        }
+        if e.abertas_falhando > 0 {
+            e.abertas_falhando -= 1;
+            return Err(ErroConsulta::Indisponivel("timeout na consulta".to_owned()));
+        }
+        let do_robo = e
+            .ordens
+            .iter()
+            .filter(|o| &o.simbolo == simbolo && o.estado.viva())
+            .cloned()
+            .map(OrdemAbertaConta::from);
+        let manuais = e
+            .ordens_manuais
+            .iter()
+            .filter(|o| &o.simbolo == simbolo)
+            .cloned();
+        Ok(do_robo.chain(manuais).collect())
     }
 
     fn negocios(&self, simbolo: &Simbolo, desde: &Cursor) -> Result<Vec<Fill>, ErroConsulta> {
@@ -1135,5 +1227,41 @@ mod testes {
                 disparo: d("48000")
             }
         );
+    }
+
+    #[test]
+    fn ordens_abertas_da_conta_trazem_as_do_robo_e_as_manuais() {
+        let f = falsa();
+        f.programar(Comportamento::AceitarParcial { qtd: d("0.005") });
+        f.criar_ordem(&pedido("a1", btc(), "0.01")).unwrap();
+        let m = f.ordem_manual_aberta(&btc(), LadoOrdem::Venda, "LIMIT", d("0.5"), Some(d("120")));
+        f.ordem_manual_aberta(&eth(), LadoOrdem::Venda, "LIMIT", d("1"), None);
+        let v = f.ordens_abertas_da_conta(&btc()).unwrap();
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert_eq!(
+            (v[0].client_order_id.as_str(), v[0].tipo.as_str()),
+            ("a1", "MARKET")
+        );
+        assert_eq!(v[1], m);
+        assert_eq!(
+            (m.preco, m.qtd, m.lado),
+            (Some(d("120")), d("0.5"), LadoOrdem::Venda)
+        );
+        // a manual não aparece na lista estrita do robô
+        assert_eq!(f.ordens_abertas(&btc()).unwrap().len(), 1);
+        f.fechar_ordem_manual(&m.client_order_id);
+        assert_eq!(f.ordens_abertas_da_conta(&btc()).unwrap().len(), 1);
+
+        f.limitar_ordens_abertas(1).falhar_ordens_abertas(1);
+        assert!(matches!(
+            f.ordens_abertas_da_conta(&btc()),
+            Err(ErroConsulta::LimiteTaxa { .. })
+        ));
+        assert!(matches!(
+            f.ordens_abertas_da_conta(&btc()),
+            Err(ErroConsulta::Indisponivel(_))
+        ));
+        assert!(f.ordens_abertas_da_conta(&btc()).is_ok());
+        assert_eq!(f.chamadas(Metodo::OrdensAbertas), 6);
     }
 }

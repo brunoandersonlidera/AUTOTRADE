@@ -52,6 +52,9 @@ pub enum ErroArmazenamento {
     /// Importação do Python recusada (nada foi gravado).
     #[error("importação recusada: {0}")]
     ImportacaoRecusada(String),
+    /// Liberação de venda manual recusada (nada foi gravado).
+    #[error("liberação recusada: {0}")]
+    LiberacaoRecusada(String),
 }
 
 type Res<T> = Result<T, ErroArmazenamento>;
@@ -207,6 +210,44 @@ pub struct DivergenciaFill {
     pub gravado: ValoresFill,
     pub recebido: ValoresFill,
     pub registrada_em: DateTime<Utc>,
+}
+
+/// Venda manual (fill de venda sem intenção do robô) num símbolo com posição do robô, feita
+/// depois que a posição abriu, com o que ainda não foi liberado (R7b.D2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendaManualLivre {
+    pub id_negocio: String,
+    pub em: DateTime<Utc>,
+    pub qtd: Decimal,
+    /// `qtd` menos o já usado como prova de liberações.
+    pub livre: Decimal,
+}
+
+/// Pedido do operador para liberar parte de uma posição do robô vendida fora dele (R7b.D2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PedidoLiberacao {
+    pub venue: String,
+    pub ambiente: Ambiente,
+    pub conta: String,
+    pub mercado: Mercado,
+    pub simbolo: Simbolo,
+    pub qtd: Decimal,
+    pub autor: String,
+    pub motivo: String,
+}
+
+/// Liberação gravada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Liberacao {
+    pub simbolo: Simbolo,
+    pub qtd: Decimal,
+    /// O que voltou ao orçamento, na proporção da quantidade (SPEC-002 P7).
+    pub orcamento_devolvido: Decimal,
+    pub autor: String,
+    pub motivo: String,
+    pub criada_em: DateTime<Utc>,
+    /// Fills de venda manual que provam a liberação: (id do negócio, quantidade usada).
+    pub provas: Vec<(String, Decimal)>,
 }
 
 /// Posição aberta pelo robô num símbolo, lida dos fills gravados (spot: só comprada).
@@ -870,112 +911,7 @@ impl Banco {
         conta: &str,
         mercado: Mercado,
     ) -> Res<Vec<PosicaoAberta>> {
-        let amb = texto::ambiente(ambiente);
-        let merc = texto::mercado(mercado);
-        let mut st = self.conn.prepare(
-            "SELECT f.simbolo, f.lado, f.qtd, f.preco, f.comissao, f.ativo_comissao,
-                 f.id_externo, f.em
-             FROM fills f
-             WHERE f.venue = ?1 AND f.ambiente = ?2 AND f.conta = ?3 AND f.mercado = ?4
-               AND EXISTS (SELECT 1 FROM intencoes i
-                           WHERE i.venue = f.venue AND i.ambiente = f.ambiente
-                             AND i.conta = f.conta AND i.mercado = f.mercado
-                             AND i.simbolo = f.simbolo AND i.tipo_id_externo = ?5
-                             AND i.id_externo = f.id_externo)
-             ORDER BY f.id",
-        )?;
-        let linhas = st
-            .query_map(
-                params![venue, amb, conta, merc, TIPO_CLIENT_ORDER_ID],
-                |r| {
-                    Ok([
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                    ])
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        // símbolo → (qtd líquida, fills por client id: Σqtd, Σqtd×preço, primeiro instante)
-        type PorOrdem = std::collections::HashMap<String, (Decimal, Decimal, DateTime<Utc>)>;
-        let mut por_simbolo: std::collections::BTreeMap<String, (Simbolo, Decimal, PorOrdem)> =
-            std::collections::BTreeMap::new();
-        for c in &linhas {
-            let simbolo = texto::ler_simbolo(&c[0])?;
-            let lado = texto::ler_lado(&c[1])?;
-            let qtd = texto::ler_decimal(&c[2])?;
-            let preco = texto::ler_decimal(&c[3])?;
-            let comissao = texto::ler_decimal(&c[4])?;
-            let em = texto::ler_instante(&c[7])?;
-            let base_paga = c[5] == simbolo.base();
-            let e = por_simbolo
-                .entry(c[0].clone())
-                .or_insert_with(|| (simbolo, Decimal::ZERO, PorOrdem::new()));
-            match lado {
-                LadoOrdem::Compra => e.1 += qtd,
-                LadoOrdem::Venda => e.1 -= qtd,
-            }
-            if base_paga {
-                e.1 -= comissao;
-            }
-            let o =
-                e.2.entry(c[6].clone())
-                    .or_insert((Decimal::ZERO, Decimal::ZERO, em));
-            o.0 += qtd;
-            o.1 += qtd * preco;
-        }
-        let mut st = self.conn.prepare(
-            "SELECT i.decision_id, i.simbolo, i.id_externo, p.stop, p.alvo
-             FROM intencoes i LEFT JOIN protecoes p ON p.intencao_id = i.id
-             WHERE i.venue = ?1 AND i.ambiente = ?2 AND i.conta = ?3 AND i.mercado = ?4
-               AND i.entrada = 1 AND i.lado = 'compra'
-             ORDER BY i.id DESC",
-        )?;
-        let entradas = st
-            .query_map(params![venue, amb, conta, merc], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut abertas = Vec::new();
-        for (nome, (simbolo, qtd, por_ordem)) in por_simbolo {
-            if qtd <= Decimal::ZERO {
-                continue;
-            }
-            let achada = entradas
-                .iter()
-                .filter(|e| e.1 == nome)
-                .find_map(|e| por_ordem.get(&e.2).map(|o| (e, o)));
-            let Some(((did, _, _, stop, alvo), (soma_qtd, soma_valor, primeiro))) = achada else {
-                continue;
-            };
-            let protecao = match stop {
-                Some(s) => Some(Protecao {
-                    stop: texto::ler_decimal(s)?,
-                    alvo: alvo.as_deref().map(texto::ler_decimal).transpose()?,
-                }),
-                None => None,
-            };
-            abertas.push(PosicaoAberta {
-                simbolo,
-                qtd,
-                decision_id_entrada: DecisionId::novo(did.clone())?,
-                entrada: *soma_valor / *soma_qtd,
-                aberta_em: *primeiro,
-                protecao,
-            });
-        }
-        Ok(abertas)
+        posicoes_abertas_em(&self.conn, venue, ambiente, conta, mercado)
     }
 
     // --- base da perda diária (SPEC-002 P8) -------------------------------------------------
@@ -1446,6 +1382,265 @@ impl Banco {
             })
         })?;
         Ok(linhas.collect::<Result<_, _>>()?)
+    }
+
+    // --- liberação de venda manual (R7b.D2) -------------------------------------------------
+
+    /// Contas (venue, ambiente, conta, mercado) com alguma intenção gravada, em ordem.
+    pub fn contas_com_intencoes(&self) -> Res<Vec<(String, Ambiente, String, Mercado)>> {
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT venue, ambiente, conta, mercado FROM intencoes
+             ORDER BY venue, ambiente, conta, mercado",
+        )?;
+        let linhas = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        linhas
+            .into_iter()
+            .map(|(v, a, c, m)| Ok((v, texto::ler_ambiente(&a)?, c, texto::ler_mercado(&m)?)))
+            .collect()
+    }
+
+    /// Vendas manuais no símbolo feitas desde que a posição do robô abriu, com o que ainda não
+    /// foi usado como prova. Sem posição do robô no símbolo, nada.
+    pub fn vendas_manuais_livres(
+        &self,
+        venue: &str,
+        ambiente: Ambiente,
+        conta: &str,
+        mercado: Mercado,
+        simbolo: &Simbolo,
+    ) -> Res<Vec<VendaManualLivre>> {
+        let Some(p) = posicoes_abertas_em(&self.conn, venue, ambiente, conta, mercado)?
+            .into_iter()
+            .find(|p| &p.simbolo == simbolo)
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(vendas_manuais_livres_em(
+            &self.conn,
+            venue,
+            ambiente,
+            conta,
+            mercado,
+            simbolo,
+            p.aberta_em,
+        )?
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect())
+    }
+
+    /// O operador libera `qtd` de uma posição do robô que foi vendida fora dele (R7b.D2). Numa
+    /// transação só:
+    /// - recusa sem autor ou motivo, com `qtd ≤ 0`, fora do spot, com ordem do robô sem
+    ///   desfecho no símbolo, sem posição do robô, com `qtd` maior que a posição ou maior que
+    ///   as vendas manuais ainda livres (as feitas desde que a posição abriu);
+    /// - grava a liberação e as provas (das vendas mais antigas para as mais novas);
+    /// - devolve ao orçamento o convertido na proporção de `qtd`, como uma saída do robô.
+    ///
+    /// Depois dela, [`Banco::posicoes_abertas`] já não conta `qtd`.
+    pub fn liberar_venda_manual(
+        &mut self,
+        p: &PedidoLiberacao,
+        em: DateTime<Utc>,
+    ) -> Res<Liberacao> {
+        let recusa = |m: String| Err(ErroArmazenamento::LiberacaoRecusada(m));
+        if p.autor.trim().is_empty() || p.motivo.trim().is_empty() {
+            return recusa("sem autor ou motivo".to_owned());
+        }
+        if p.qtd <= Decimal::ZERO {
+            return recusa(format!("quantidade {} não é positiva", p.qtd));
+        }
+        if p.mercado != Mercado::Spot {
+            return recusa("só spot (futuros chegam na R8)".to_owned());
+        }
+        let amb = texto::ambiente(p.ambiente);
+        let merc = texto::mercado(p.mercado);
+        let nome = p.simbolo.to_string();
+        let agora = texto::instante(em);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let vivos = [
+            EstadoOrdem::Preparada,
+            EstadoOrdem::EmEnvio,
+            EstadoOrdem::Aberta,
+            EstadoOrdem::Parcial,
+            EstadoOrdem::Incerta,
+            EstadoOrdem::EmConciliacao,
+        ]
+        .map(EstadoOrdem::nome);
+        let viva: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM intencoes WHERE venue = ?1 AND ambiente = ?2
+                 AND conta = ?3 AND mercado = ?4 AND simbolo = ?5
+                 AND estado IN (?6, ?7, ?8, ?9, ?10, ?11))",
+            params![
+                p.venue, amb, p.conta, merc, nome, vivos[0], vivos[1], vivos[2], vivos[3],
+                vivos[4], vivos[5]
+            ],
+            |r| r.get(0),
+        )?;
+        if viva {
+            return recusa(format!(
+                "{nome} tem ordem do robô sem desfecho; espere o desfecho"
+            ));
+        }
+        let Some(posicao) = posicoes_abertas_em(&tx, &p.venue, p.ambiente, &p.conta, p.mercado)?
+            .into_iter()
+            .find(|x| x.simbolo == p.simbolo)
+        else {
+            return recusa(format!("sem posição do robô em {nome}"));
+        };
+        if p.qtd > posicao.qtd {
+            return recusa(format!(
+                "{} é mais que a posição do robô em {nome} ({})",
+                p.qtd, posicao.qtd
+            ));
+        }
+        let livres = vendas_manuais_livres_em(
+            &tx,
+            &p.venue,
+            p.ambiente,
+            &p.conta,
+            p.mercado,
+            &p.simbolo,
+            posicao.aberta_em,
+        )?;
+        let total: Decimal = livres.iter().map(|(_, v)| v.livre).sum();
+        if p.qtd > total {
+            return recusa(format!(
+                "{} é mais que as vendas manuais ainda não liberadas em {nome} desde {} ({total})",
+                p.qtd,
+                texto::instante(posicao.aberta_em)
+            ));
+        }
+        let devolvido = devolver_quantidade(
+            &tx,
+            &p.venue,
+            amb,
+            &p.conta,
+            merc,
+            &nome,
+            LadoOrdem::Compra,
+            p.qtd,
+            &agora,
+        )?;
+        tx.execute(
+            "INSERT INTO liberacoes (venue, ambiente, conta, mercado, simbolo, qtd,
+                 orcamento_devolvido, autor, motivo, criada_em)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                p.venue,
+                amb,
+                p.conta,
+                merc,
+                nome,
+                p.qtd.to_string(),
+                devolvido.to_string(),
+                p.autor,
+                p.motivo,
+                agora
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        let mut falta = p.qtd;
+        let mut provas = Vec::new();
+        for (fill_id, v) in livres {
+            if falta <= Decimal::ZERO {
+                break;
+            }
+            let usada = v.livre.min(falta);
+            if usada <= Decimal::ZERO {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO liberacao_fills (liberacao_id, fill_id, qtd) VALUES (?1, ?2, ?3)",
+                params![id, fill_id, usada.to_string()],
+            )?;
+            provas.push((v.id_negocio, usada));
+            falta -= usada;
+        }
+        tx.commit()?;
+        Ok(Liberacao {
+            simbolo: p.simbolo.clone(),
+            qtd: p.qtd,
+            orcamento_devolvido: devolvido,
+            autor: p.autor.clone(),
+            motivo: p.motivo.clone(),
+            criada_em: em,
+            provas,
+        })
+    }
+
+    /// Liberações gravadas da conta, na ordem de gravação.
+    pub fn liberacoes(
+        &self,
+        venue: &str,
+        ambiente: Ambiente,
+        conta: &str,
+        mercado: Mercado,
+    ) -> Res<Vec<Liberacao>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, simbolo, qtd, orcamento_devolvido, autor, motivo, criada_em
+             FROM liberacoes
+             WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND mercado = ?4 ORDER BY id",
+        )?;
+        let linhas = st
+            .query_map(
+                params![
+                    venue,
+                    texto::ambiente(ambiente),
+                    conta,
+                    texto::mercado(mercado)
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        [
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                        ],
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut st = self.conn.prepare(
+            "SELECT f.id_negocio, lf.qtd FROM liberacao_fills lf JOIN fills f ON f.id = lf.fill_id
+             WHERE lf.liberacao_id = ?1 ORDER BY f.id",
+        )?;
+        let mut v = Vec::with_capacity(linhas.len());
+        for (id, c) in linhas {
+            let provas = st
+                .query_map([id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|(n, q)| Ok((n, texto::ler_decimal(&q)?)))
+                .collect::<Res<Vec<_>>>()?;
+            v.push(Liberacao {
+                simbolo: texto::ler_simbolo(&c[0])?,
+                qtd: texto::ler_decimal(&c[1])?,
+                orcamento_devolvido: texto::ler_decimal(&c[2])?,
+                autor: c[3].clone(),
+                motivo: c[4].clone(),
+                criada_em: texto::ler_instante(&c[5])?,
+                provas,
+            });
+        }
+        Ok(v)
     }
 
     /// Há intenção em `EM_ENVIO`, `INCERTA` ou `EM_CONCILIACAO` neste símbolo da conta? Se
@@ -2139,6 +2334,206 @@ fn converter_reserva(conn: &Connection, f: &Fill, agora: &str) -> Res<()> {
     Ok(())
 }
 
+/// Vendas manuais (fill de venda sem intenção do robô) do símbolo feitas a partir de `desde`,
+/// das mais antigas para as mais novas, com o id do fill e o que ainda não foi usado como prova.
+fn vendas_manuais_livres_em(
+    conn: &Connection,
+    venue: &str,
+    ambiente: Ambiente,
+    conta: &str,
+    mercado: Mercado,
+    simbolo: &Simbolo,
+    desde: DateTime<Utc>,
+) -> Res<Vec<(i64, VendaManualLivre)>> {
+    let mut st = conn.prepare(
+        "SELECT f.id, f.id_negocio, f.qtd, f.em,
+             (SELECT group_concat(lf.qtd, ' ') FROM liberacao_fills lf WHERE lf.fill_id = f.id)
+         FROM fills f
+         WHERE f.venue = ?1 AND f.ambiente = ?2 AND f.conta = ?3 AND f.mercado = ?4
+           AND f.simbolo = ?5 AND f.lado = 'venda'
+           AND NOT EXISTS (SELECT 1 FROM intencoes i
+                           WHERE i.venue = f.venue AND i.ambiente = f.ambiente
+                             AND i.conta = f.conta AND i.mercado = f.mercado
+                             AND i.simbolo = f.simbolo AND i.tipo_id_externo = ?6
+                             AND i.id_externo = f.id_externo)
+         ORDER BY f.id",
+    )?;
+    let linhas = st
+        .query_map(
+            params![
+                venue,
+                texto::ambiente(ambiente),
+                conta,
+                texto::mercado(mercado),
+                simbolo.to_string(),
+                TIPO_CLIENT_ORDER_ID
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut v = Vec::new();
+    for (id, id_negocio, qtd, em, usadas) in linhas {
+        let em = texto::ler_instante(&em)?;
+        if em < desde {
+            continue;
+        }
+        let qtd = texto::ler_decimal(&qtd)?;
+        let mut usado = Decimal::ZERO;
+        for u in usadas.as_deref().unwrap_or("").split_whitespace() {
+            usado += texto::ler_decimal(u)?;
+        }
+        v.push((
+            id,
+            VendaManualLivre {
+                id_negocio,
+                em,
+                qtd,
+                livre: qtd - usado,
+            },
+        ));
+    }
+    Ok(v)
+}
+
+/// Corpo de [`Banco::posicoes_abertas`], para rodar também dentro de uma transação.
+fn posicoes_abertas_em(
+    conn: &Connection,
+    venue: &str,
+    ambiente: Ambiente,
+    conta: &str,
+    mercado: Mercado,
+) -> Res<Vec<PosicaoAberta>> {
+    let amb = texto::ambiente(ambiente);
+    let merc = texto::mercado(mercado);
+    let mut st = conn.prepare(
+        "SELECT f.simbolo, f.lado, f.qtd, f.preco, f.comissao, f.ativo_comissao,
+             f.id_externo, f.em
+         FROM fills f
+         WHERE f.venue = ?1 AND f.ambiente = ?2 AND f.conta = ?3 AND f.mercado = ?4
+           AND EXISTS (SELECT 1 FROM intencoes i
+                       WHERE i.venue = f.venue AND i.ambiente = f.ambiente
+                         AND i.conta = f.conta AND i.mercado = f.mercado
+                         AND i.simbolo = f.simbolo AND i.tipo_id_externo = ?5
+                         AND i.id_externo = f.id_externo)
+         ORDER BY f.id",
+    )?;
+    let linhas = st
+        .query_map(
+            params![venue, amb, conta, merc, TIPO_CLIENT_ORDER_ID],
+            |r| {
+                Ok([
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ])
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    // símbolo → (qtd líquida, fills por client id: Σqtd, Σqtd×preço, primeiro instante)
+    type PorOrdem = std::collections::HashMap<String, (Decimal, Decimal, DateTime<Utc>)>;
+    let mut por_simbolo: std::collections::BTreeMap<String, (Simbolo, Decimal, PorOrdem)> =
+        std::collections::BTreeMap::new();
+    for c in &linhas {
+        let simbolo = texto::ler_simbolo(&c[0])?;
+        let lado = texto::ler_lado(&c[1])?;
+        let qtd = texto::ler_decimal(&c[2])?;
+        let preco = texto::ler_decimal(&c[3])?;
+        let comissao = texto::ler_decimal(&c[4])?;
+        let em = texto::ler_instante(&c[7])?;
+        let base_paga = c[5] == simbolo.base();
+        let e = por_simbolo
+            .entry(c[0].clone())
+            .or_insert_with(|| (simbolo, Decimal::ZERO, PorOrdem::new()));
+        match lado {
+            LadoOrdem::Compra => e.1 += qtd,
+            LadoOrdem::Venda => e.1 -= qtd,
+        }
+        if base_paga {
+            e.1 -= comissao;
+        }
+        let o =
+            e.2.entry(c[6].clone())
+                .or_insert((Decimal::ZERO, Decimal::ZERO, em));
+        o.0 += qtd;
+        o.1 += qtd * preco;
+    }
+    let mut st = conn.prepare(
+        "SELECT i.decision_id, i.simbolo, i.id_externo, p.stop, p.alvo
+         FROM intencoes i LEFT JOIN protecoes p ON p.intencao_id = i.id
+         WHERE i.venue = ?1 AND i.ambiente = ?2 AND i.conta = ?3 AND i.mercado = ?4
+           AND i.entrada = 1 AND i.lado = 'compra'
+         ORDER BY i.id DESC",
+    )?;
+    let entradas = st
+        .query_map(params![venue, amb, conta, merc], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    // R7b.D2: o que o operador liberou (vendido fora do robô) sai da posição.
+    let mut st = conn.prepare(
+        "SELECT simbolo, qtd FROM liberacoes
+         WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND mercado = ?4",
+    )?;
+    let liberadas = st
+        .query_map(params![venue, amb, conta, merc], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (nome, qtd) in &liberadas {
+        if let Some(e) = por_simbolo.get_mut(nome) {
+            e.1 -= texto::ler_decimal(qtd)?;
+        }
+    }
+    let mut abertas = Vec::new();
+    for (nome, (simbolo, qtd, por_ordem)) in por_simbolo {
+        if qtd <= Decimal::ZERO {
+            continue;
+        }
+        let achada = entradas
+            .iter()
+            .filter(|e| e.1 == nome)
+            .find_map(|e| por_ordem.get(&e.2).map(|o| (e, o)));
+        let Some(((did, _, _, stop, alvo), (soma_qtd, soma_valor, primeiro))) = achada else {
+            continue;
+        };
+        let protecao = match stop {
+            Some(s) => Some(Protecao {
+                stop: texto::ler_decimal(s)?,
+                alvo: alvo.as_deref().map(texto::ler_decimal).transpose()?,
+            }),
+            None => None,
+        };
+        abertas.push(PosicaoAberta {
+            simbolo,
+            qtd,
+            decision_id_entrada: DecisionId::novo(did.clone())?,
+            entrada: *soma_valor / *soma_qtd,
+            aberta_em: *primeiro,
+            protecao,
+        });
+    }
+    Ok(abertas)
+}
+
 /// Depois de um fill novo de **saída ou stop do robô** (intenção com `entrada = 0`): devolve
 /// ao orçamento o convertido das entradas no lado oposto (mesmo símbolo, venue, ambiente, conta
 /// e mercado), na proporção da quantidade encerrada, das mais antigas para as mais novas
@@ -2174,6 +2569,36 @@ fn devolver_por_saida(conn: &Connection, f: &Fill, agora: &str) -> Res<()> {
         LadoOrdem::Compra => LadoOrdem::Venda,
         LadoOrdem::Venda => LadoOrdem::Compra,
     };
+    devolver_quantidade(
+        conn,
+        &f.venue,
+        amb,
+        &f.conta,
+        merc,
+        &simbolo,
+        lado_da_entrada,
+        f.qtd,
+        agora,
+    )?;
+    Ok(())
+}
+
+/// Devolve ao orçamento o convertido das entradas do lado dado (mesmo símbolo, venue, ambiente,
+/// conta e mercado), na proporção de `qtd_fechada`, das mais antigas para as mais novas
+/// (SPEC-002 P7). Devolve o total que voltou. Usado pelas saídas do robô e pela liberação de
+/// venda manual (R7b.D2).
+#[allow(clippy::too_many_arguments)]
+fn devolver_quantidade(
+    conn: &Connection,
+    venue: &str,
+    amb: &str,
+    conta: &str,
+    merc: &str,
+    simbolo: &str,
+    lado_da_entrada: LadoOrdem,
+    qtd_fechada: Decimal,
+    agora: &str,
+) -> Res<Decimal> {
     let mut st = conn.prepare(
         "SELECT r.id, r.valor, r.convertido, r.devolvido, i.qtd
          FROM reservas r JOIN intencoes i ON i.id = r.intencao_id
@@ -2184,9 +2609,9 @@ fn devolver_por_saida(conn: &Connection, f: &Fill, agora: &str) -> Res<()> {
     )?;
     let linhas = st.query_map(
         params![
-            f.venue,
+            venue,
             amb,
-            f.conta,
+            conta,
             merc,
             simbolo,
             texto::lado(lado_da_entrada)
@@ -2212,7 +2637,8 @@ fn devolver_por_saida(conn: &Connection, f: &Fill, agora: &str) -> Res<()> {
             texto::ler_decimal(&qtd)?,
         ));
     }
-    let mut a_fechar = f.qtd;
+    let mut a_fechar = qtd_fechada;
+    let mut total = Decimal::ZERO;
     for (id, valor, convertido, devolvido, qtd) in abertas {
         if a_fechar <= Decimal::ZERO {
             break;
@@ -2240,8 +2666,9 @@ fn devolver_por_saida(conn: &Connection, f: &Fill, agora: &str) -> Res<()> {
             params![(devolvido + volta).to_string(), agora, id],
         )?;
         a_fechar -= fechadas;
+        total += volta;
     }
-    Ok(())
+    Ok(total)
 }
 
 /// No desfecho da intenção: `PREENCHIDA` converte o restante; `REJEITADA`, `CANCELADA` e

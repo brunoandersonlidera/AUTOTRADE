@@ -6,7 +6,9 @@
 //!    das `PREPARADA` mais velhas que o prazo (SPEC-003 R17; libera a reserva). Depois, a
 //!    **leitura contínua** dos negócios dos símbolos com posição do robô (R7b.D1): grava também
 //!    os de ordens manuais, que não mudam a posição do robô mas provam uma venda manual. Um
-//!    negócio repetido com outros valores vira alerta no relatório (vale o gravado).
+//!    negócio repetido com outros valores vira alerta no relatório (vale o gravado). A mesma
+//!    leitura traz as ordens abertas à mão nesses símbolos e as vendas manuais ainda não
+//!    liberadas (R7b.D2): só avisos; quem decide é o operador.
 //! 1. **Stops e alvos** de cada posição aberta, a cada ciclo e antes dos sinais (SPEC-002 R6),
 //!    com o último preço. A posição vem dos fills gravados; stop e alvo foram gravados com a
 //!    entrada.
@@ -142,6 +144,9 @@ pub struct RelatorioCiclo {
     /// Negócios recebidos de novo com valores diferentes dos gravados neste ciclo: alerta para o
     /// operador; o gravado vale (R7b.D1).
     pub divergencias: Vec<DivergenciaFill>,
+    /// Símbolos com posição do robô e venda manual ainda não liberada, com a quantidade livre
+    /// (R7b.D2): o operador decide com `autotrade operador liberar`. A cada ciclo, até liberar.
+    pub vendas_manuais: Vec<(Simbolo, Decimal)>,
     /// Capital estimado no ciclo; `None` sem saldos (entradas não acontecem).
     pub capital: Option<Decimal>,
     pub eventos: Vec<Evento>,
@@ -244,6 +249,23 @@ impl<'a> Robo<'a> {
         )?;
 
         let mut posicoes = self.posicoes()?;
+        for s in posicoes.keys() {
+            let livre: Decimal = self
+                .banco
+                .vendas_manuais_livres(
+                    &self.cfg.venue,
+                    self.cfg.ambiente,
+                    &self.cfg.conta,
+                    Mercado::Spot,
+                    s,
+                )?
+                .iter()
+                .map(|v| v.livre)
+                .sum();
+            if livre > Decimal::ZERO {
+                rel.vendas_manuais.push((s.clone(), livre));
+            }
+        }
         let mut simbolos: BTreeSet<Simbolo> = self.cfg.pares.iter().cloned().collect();
         simbolos.extend(posicoes.keys().cloned());
         let mut precos = BTreeMap::new();

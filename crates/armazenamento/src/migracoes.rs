@@ -322,6 +322,40 @@ CREATE TRIGGER divergencias_fill_nao_apaga BEFORE DELETE ON divergencias_fill
 BEGIN SELECT RAISE(ABORT, 'divergência não é apagada'); END;
 ";
 
+/// R7b.D2: liberação, pelo operador, da parte de uma posição do robô vendida fora dele (no site
+/// ou no app). Cada liberação diz quanto saiu da posição, quanto voltou ao orçamento e quais
+/// fills de venda manual a provam (e quanto de cada). Só inserções.
+const V8: &str = "
+CREATE TABLE liberacoes (
+    id                  INTEGER PRIMARY KEY,
+    venue               TEXT NOT NULL,
+    ambiente            TEXT NOT NULL CHECK (ambiente IN ('demo','producao')),
+    conta               TEXT NOT NULL,
+    mercado             TEXT NOT NULL CHECK (mercado IN ('spot','futuros')),
+    simbolo             TEXT NOT NULL,
+    qtd                 TEXT NOT NULL,
+    orcamento_devolvido TEXT NOT NULL,
+    autor               TEXT NOT NULL CHECK (length(trim(autor)) > 0),
+    motivo              TEXT NOT NULL CHECK (length(trim(motivo)) > 0),
+    criada_em           TEXT NOT NULL
+);
+CREATE TRIGGER liberacoes_imutaveis BEFORE UPDATE ON liberacoes
+BEGIN SELECT RAISE(ABORT, 'liberação é imutável'); END;
+CREATE TRIGGER liberacoes_nao_apaga BEFORE DELETE ON liberacoes
+BEGIN SELECT RAISE(ABORT, 'liberação não é apagada'); END;
+
+CREATE TABLE liberacao_fills (
+    liberacao_id INTEGER NOT NULL REFERENCES liberacoes (id),
+    fill_id      INTEGER NOT NULL REFERENCES fills (id),
+    qtd          TEXT NOT NULL,
+    PRIMARY KEY (liberacao_id, fill_id)
+);
+CREATE TRIGGER liberacao_fills_imutaveis BEFORE UPDATE ON liberacao_fills
+BEGIN SELECT RAISE(ABORT, 'prova da liberação é imutável'); END;
+CREATE TRIGGER liberacao_fills_nao_apaga BEFORE DELETE ON liberacao_fills
+BEGIN SELECT RAISE(ABORT, 'prova da liberação não é apagada'); END;
+";
+
 /// Migrações em ordem; versões começam em 1 e crescem de 1 em 1.
 pub(crate) const MIGRACOES: &[(i64, &str)] = &[
     (1, V1),
@@ -331,6 +365,7 @@ pub(crate) const MIGRACOES: &[(i64, &str)] = &[
     (5, V5),
     (6, V6),
     (7, V7),
+    (8, V8),
 ];
 
 pub(crate) fn ultima_versao() -> i64 {

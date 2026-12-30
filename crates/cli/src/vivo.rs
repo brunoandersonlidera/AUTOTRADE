@@ -22,7 +22,9 @@ use anyhow::{Context, Result, bail};
 use autotrade_armazenamento::{Banco, ComandoOperador};
 use autotrade_binance::ClienteBinance;
 use autotrade_dominio::config::Config;
-use autotrade_dominio::{Ambiente, Credenciais, DecisionId, EstadoOrdem, Mercado, Simbolo, Utc};
+use autotrade_dominio::{
+    Ambiente, Credenciais, Decimal, DecisionId, EstadoOrdem, Mercado, Simbolo, Utc,
+};
 use autotrade_estrategia::EmaCross;
 use autotrade_exchange::Exchange;
 use autotrade_motor::{
@@ -336,7 +338,26 @@ pub fn resumo_ciclo(rel: &RelatorioCiclo) -> Vec<String> {
     }
     for (s, erro) in &n.falhas {
         v.push(format!(
-            "{s}: leitura de negócios falhou, fica para o próximo ciclo: {erro}"
+            "{s}: leitura falhou, fica para o próximo ciclo: {erro}"
+        ));
+    }
+    for o in &n.ordens_manuais {
+        v.push(format!(
+            "ALERTA: ordem aberta fora do robô em {}: {:?} {} {} a {} (ordem {}); ela bloqueia \
+             saldo e pode fazer a venda do robô ser recusada; o robô não mexe nela",
+            o.simbolo,
+            o.lado,
+            o.tipo,
+            o.qtd - o.qtd_executada,
+            o.preco
+                .map_or_else(|| "mercado".to_owned(), |p| p.to_string()),
+            o.client_order_id
+        ));
+    }
+    for (s, livre) in &rel.vendas_manuais {
+        v.push(format!(
+            "AVISO: {s} tem {livre} vendido fora do robô e não liberado; a posição do robô ainda \
+             o conta. Confira e use `autotrade operador liberar`"
         ));
     }
     for d in &rel.divergencias {
@@ -553,6 +574,120 @@ pub fn rejeitar(banco: &mut Banco, decision_id: &str, autor: &str, motivo: &str)
         Utc::now(),
     )?;
     Ok(())
+}
+
+/// Vendas manuais ainda não liberadas nas posições do robô de todas as contas do banco
+/// (R7b.D2), uma linha por símbolo.
+pub fn vendas_manuais(banco: &Banco) -> Result<Vec<String>> {
+    let mut linhas = Vec::new();
+    for (venue, ambiente, conta, mercado) in banco.contas_com_intencoes()? {
+        if mercado != Mercado::Spot {
+            continue;
+        }
+        for p in banco.posicoes_abertas(&venue, ambiente, &conta, mercado)? {
+            let livres: Vec<_> = banco
+                .vendas_manuais_livres(&venue, ambiente, &conta, mercado, &p.simbolo)?
+                .into_iter()
+                .filter(|v| v.livre > Decimal::ZERO)
+                .collect();
+            if livres.is_empty() {
+                continue;
+            }
+            let total: Decimal = livres.iter().map(|v| v.livre).sum();
+            let provas: Vec<String> = livres
+                .iter()
+                .map(|v| format!("{} ({})", v.id_negocio, v.livre))
+                .collect();
+            linhas.push(format!(
+                "{venue} | {ambiente} | {conta} | {} | posição do robô {} | vendido à mão e não \
+                 liberado {total} | negócios {}",
+                p.simbolo,
+                p.qtd,
+                provas.join(", ")
+            ));
+        }
+    }
+    Ok(linhas)
+}
+
+/// Conta escolhida para a liberação: a única com intenção no spot que bate com os filtros.
+fn conta_para_liberar(
+    banco: &Banco,
+    venue: Option<&str>,
+    ambiente: Option<Ambiente>,
+    conta: Option<&str>,
+) -> Result<(String, Ambiente, String)> {
+    let contas: Vec<_> = banco
+        .contas_com_intencoes()?
+        .into_iter()
+        .filter(|(v, a, c, m)| {
+            *m == Mercado::Spot
+                && venue.is_none_or(|x| x == v)
+                && ambiente.is_none_or(|x| x == *a)
+                && conta.is_none_or(|x| x == c)
+        })
+        .collect();
+    match contas.as_slice() {
+        [(v, a, c, _)] => Ok((v.clone(), *a, c.clone())),
+        [] => bail!("nenhuma conta do robô no banco bate com --venue, --ambiente e --conta"),
+        varias => bail!(
+            "o banco tem {} contas do robô; escolha com --venue, --ambiente e --conta: {}",
+            varias.len(),
+            varias
+                .iter()
+                .map(|(v, a, c, _)| format!("{v}/{a}/{c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// O que o operador pede em `autotrade operador liberar`.
+pub struct OpcoesLiberar<'a> {
+    pub simbolo: &'a str,
+    pub qtd: &'a str,
+    pub autor: &'a str,
+    pub motivo: &'a str,
+    pub venue: Option<&'a str>,
+    pub ambiente: Option<Ambiente>,
+    pub conta: Option<&'a str>,
+}
+
+/// Libera parte de uma posição do robô vendida fora dele (R7b.D2). Como `rejeitar`, não trava
+/// o banco: a transação confere posição, vendas manuais e ordens sem desfecho.
+pub fn liberar(banco: &mut Banco, o: &OpcoesLiberar<'_>) -> Result<String> {
+    let simbolo: Simbolo = o
+        .simbolo
+        .parse()
+        .map_err(|_| anyhow::anyhow!("símbolo inválido: {:?} (use BASE/COTACAO)", o.simbolo))?;
+    let qtd: Decimal = o
+        .qtd
+        .parse()
+        .map_err(|_| anyhow::anyhow!("quantidade inválida: {:?}", o.qtd))?;
+    let (venue, ambiente, conta) = conta_para_liberar(banco, o.venue, o.ambiente, o.conta)?;
+    let l = banco.liberar_venda_manual(
+        &autotrade_armazenamento::PedidoLiberacao {
+            venue: venue.clone(),
+            ambiente,
+            conta: conta.clone(),
+            mercado: Mercado::Spot,
+            simbolo,
+            qtd,
+            autor: o.autor.to_owned(),
+            motivo: o.motivo.to_owned(),
+        },
+        Utc::now(),
+    )?;
+    let provas: Vec<String> = l.provas.iter().map(|(n, q)| format!("{n} ({q})")).collect();
+    Ok(format!(
+        "{venue}/{ambiente}/{conta} {}: {} liberado da posição do robô; orçamento devolvido {}; \
+         provas {}; autor {}.",
+        l.simbolo,
+        l.qtd,
+        l.orcamento_devolvido,
+        provas.join(", "),
+        l.autor
+    ))
 }
 
 #[cfg(test)]
@@ -810,7 +945,30 @@ mod testes {
                 fills_novos: 2,
                 falhas: vec![(btc.clone(), "limite".to_owned())],
                 interrompido: true,
+                ordens_manuais: vec![
+                    autotrade_exchange::OrdemAbertaConta {
+                        client_order_id: "web_9".to_owned(),
+                        id_externo: "9".to_owned(),
+                        simbolo: btc.clone(),
+                        lado: LadoOrdem::Venda,
+                        tipo: "LIMIT".to_owned(),
+                        qtd: d("0.5"),
+                        qtd_executada: d("0.1"),
+                        preco: Some(d("120")),
+                    },
+                    autotrade_exchange::OrdemAbertaConta {
+                        client_order_id: "web_10".to_owned(),
+                        id_externo: "10".to_owned(),
+                        simbolo: btc.clone(),
+                        lado: LadoOrdem::Venda,
+                        tipo: "MARKET".to_owned(),
+                        qtd: d("1"),
+                        qtd_executada: d("0"),
+                        preco: None,
+                    },
+                ],
             },
+            vendas_manuais: vec![(btc.clone(), d("0.25"))],
             divergencias: vec![DivergenciaFill {
                 venue: "binance".to_owned(),
                 ambiente: Ambiente::Demo,
@@ -832,8 +990,7 @@ mod testes {
         assert!(
             linhas
                 .iter()
-                .any(|l| l.starts_with("BTC/USDT: leitura de negócios falhou")
-                    && l.ends_with("limite")),
+                .any(|l| l.starts_with("BTC/USDT: leitura falhou") && l.ends_with("limite")),
             "{linhas:?}"
         );
         let alerta = linhas
@@ -843,6 +1000,27 @@ mod testes {
         assert!(alerta.contains("gravado Venda 0.5 a 100"), "{alerta}");
         assert!(alerta.contains("recebido Venda 0.7 a 100"), "{alerta}");
         assert!(alerta.ends_with("vale o gravado"), "{alerta}");
+        let abertas: Vec<&String> = linhas
+            .iter()
+            .filter(|l| l.starts_with("ALERTA: ordem aberta fora do robô em BTC/USDT: Venda"))
+            .collect();
+        assert_eq!(abertas.len(), 2, "{linhas:?}");
+        assert!(
+            abertas[0].contains("LIMIT 0.4 a 120 (ordem web_9)"),
+            "{}",
+            abertas[0]
+        );
+        assert!(
+            abertas[1].contains("MARKET 1 a mercado (ordem web_10)"),
+            "{}",
+            abertas[1]
+        );
+        assert!(
+            linhas.iter().any(|l| l
+                .starts_with("AVISO: BTC/USDT tem 0.25 vendido fora do robô e não liberado")
+                && l.ends_with("`autotrade operador liberar`")),
+            "{linhas:?}"
+        );
         assert!(resumo_ciclo(&RelatorioCiclo::default()).is_empty());
     }
 }

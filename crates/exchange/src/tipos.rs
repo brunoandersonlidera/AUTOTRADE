@@ -78,6 +78,42 @@ pub struct OrdemRemota {
     pub estado: EstadoRemoto,
 }
 
+/// Ordem viva na conta, de qualquer tipo e de qualquer origem (R7b.D2). Serve só para o alerta
+/// de ordem manual aberta: nada do robô decide com ela. O client id e o tipo ficam como a
+/// corretora mandou (uma `LIMIT` aberta no site entra aqui; em [`OrdemRemota`] ela é erro).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrdemAbertaConta {
+    pub client_order_id: String,
+    pub id_externo: String,
+    pub simbolo: Simbolo,
+    pub lado: LadoOrdem,
+    /// Tipo como a corretora o nomeia (`LIMIT`, `MARKET`, `STOP_LOSS_LIMIT`…).
+    pub tipo: String,
+    pub qtd: Decimal,
+    pub qtd_executada: Decimal,
+    /// Preço limite; `None` em ordem sem preço (a mercado).
+    pub preco: Option<Decimal>,
+}
+
+impl From<OrdemRemota> for OrdemAbertaConta {
+    fn from(o: OrdemRemota) -> Self {
+        OrdemAbertaConta {
+            client_order_id: o.client_order_id.como_str().to_owned(),
+            id_externo: o.id_externo,
+            simbolo: o.simbolo,
+            lado: o.lado,
+            tipo: match o.tipo {
+                TipoOrdem::Mercado => "MARKET",
+                TipoOrdem::StopMercado { .. } => "STOP_MARKET",
+            }
+            .to_owned(),
+            qtd: o.qtd,
+            qtd_executada: o.qtd_executada,
+            preco: None,
+        }
+    }
+}
+
 /// Resposta de uma criação aceita: a ordem e os fills que vieram junto.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RespostaOrdem {

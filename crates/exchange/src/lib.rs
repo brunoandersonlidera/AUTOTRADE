@@ -11,8 +11,8 @@ mod tipos;
 
 pub use falsa::{Cancelamento, Comportamento, ExchangeFalsa, Metodo};
 pub use tipos::{
-    Cursor, ErroConsulta, ErroEnvio, ErroQuantizacao, EstadoRemoto, Fill, OrdemRemota, PedidoOrdem,
-    RegrasSimbolo, RespostaCancelamento, RespostaOrdem, Saldo,
+    Cursor, ErroConsulta, ErroEnvio, ErroQuantizacao, EstadoRemoto, Fill, OrdemAbertaConta,
+    OrdemRemota, PedidoOrdem, RegrasSimbolo, RespostaCancelamento, RespostaOrdem, Saldo,
 };
 
 use autotrade_dominio::config::Timeframe;
@@ -35,6 +35,20 @@ pub trait Exchange {
 
     /// Ordens do símbolo ainda vivas na corretora (`ABERTA` ou `PARCIAL`).
     fn ordens_abertas(&self, simbolo: &Simbolo) -> Result<Vec<OrdemRemota>, ErroConsulta>;
+
+    /// Todas as ordens vivas do símbolo na conta, de qualquer tipo, inclusive as abertas à mão
+    /// (R7b.D2). Só para alertar: o robô não decide nada com elas. O padrão usa
+    /// [`Exchange::ordens_abertas`], que só conhece as ordens do robô.
+    fn ordens_abertas_da_conta(
+        &self,
+        simbolo: &Simbolo,
+    ) -> Result<Vec<OrdemAbertaConta>, ErroConsulta> {
+        Ok(self
+            .ordens_abertas(simbolo)?
+            .into_iter()
+            .map(OrdemAbertaConta::from)
+            .collect())
+    }
 
     /// Negócios (fills) do símbolo depois do cursor, na ordem em que aconteceram.
     fn negocios(&self, simbolo: &Simbolo, desde: &Cursor) -> Result<Vec<Fill>, ErroConsulta>;

@@ -48,6 +48,12 @@ enum MercadoArg {
     Futuros,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum AmbienteArg {
+    Demo,
+    Producao,
+}
+
 #[derive(Subcommand)]
 enum Comando {
     /// Testa a estratégia num histórico de candles (offline).
@@ -118,6 +124,29 @@ enum AcaoOperador {
         autor: String,
         #[arg(long)]
         motivo: String,
+    },
+    /// Lista as vendas feitas fora do robô (no site ou no app) nas posições do robô e ainda
+    /// não liberadas.
+    VendasManuais,
+    /// Libera parte de uma posição do robô vendida fora dele: sai da posição e o orçamento
+    /// proporcional volta. Até o vendido à mão e não liberado, nunca mais que a posição.
+    Liberar {
+        /// Par no formato BASE/COTACAO, por exemplo BTC/USDT.
+        #[arg(long)]
+        simbolo: String,
+        #[arg(long)]
+        qtd: String,
+        #[arg(long)]
+        autor: String,
+        #[arg(long)]
+        motivo: String,
+        /// Só se o banco tiver mais de uma conta do robô.
+        #[arg(long)]
+        venue: Option<String>,
+        #[arg(long, value_enum)]
+        ambiente: Option<AmbienteArg>,
+        #[arg(long)]
+        conta: Option<String>,
     },
 }
 
@@ -322,6 +351,41 @@ fn operador(banco: &Path, acao: &AcaoOperador) -> Result<()> {
         } => {
             vivo::rejeitar(&mut b, decision_id, autor, motivo)?;
             println!("{decision_id}: EM_CONCILIACAO → REJEITADA (autor {autor}).");
+        }
+        AcaoOperador::VendasManuais => {
+            let linhas = vivo::vendas_manuais(&b)?;
+            if linhas.is_empty() {
+                println!("Nenhuma venda manual a liberar.");
+            }
+            for l in linhas {
+                println!("{l}");
+            }
+        }
+        AcaoOperador::Liberar {
+            simbolo,
+            qtd,
+            autor,
+            motivo,
+            venue,
+            ambiente,
+            conta,
+        } => {
+            let linha = vivo::liberar(
+                &mut b,
+                &vivo::OpcoesLiberar {
+                    simbolo,
+                    qtd,
+                    autor,
+                    motivo,
+                    venue: venue.as_deref(),
+                    ambiente: ambiente.map(|a| match a {
+                        AmbienteArg::Demo => autotrade_dominio::Ambiente::Demo,
+                        AmbienteArg::Producao => autotrade_dominio::Ambiente::Producao,
+                    }),
+                    conta: conta.as_deref(),
+                },
+            )?;
+            println!("{linha}");
         }
     }
     Ok(())

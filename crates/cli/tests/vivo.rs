@@ -523,3 +523,179 @@ fn paper_le_so_da_producao() {
     assert!(prod > 0, "o paper não leu os dados de produção");
     assert_eq!(demo, 0, "o paper procurou a demo");
 }
+
+/// Posição do robô de 2 BTC (orçamento 60) na conta dada, e uma venda manual de 0,5 depois.
+fn posicao_com_venda_manual(b: &mut Banco, conta: &str, dd: &str, cid: &str) {
+    let i = Intencao::nova(NovaIntencao {
+        decision_id: did(dd),
+        client_order_id: ClientOrderId::novo(cid).unwrap(),
+        ambiente: Ambiente::Demo,
+        conta: conta.into(),
+        mercado: Mercado::Spot,
+        simbolo: Simbolo::novo("BTC", "USDT").unwrap(),
+        lado: LadoOrdem::Compra,
+        tipo: TipoOrdem::Mercado,
+        qtd: d("2"),
+        reduzir_apenas: false,
+        versao_politica: "1".into(),
+        criada_em: t(0),
+    })
+    .unwrap();
+    b.inserir_entrada(
+        "binance",
+        &i,
+        Some(&autotrade_armazenamento::NovaReserva {
+            ativo: "USDT".into(),
+            valor: d("60"),
+        }),
+    )
+    .unwrap();
+    b.iniciar_envio(&did(dd), t(1)).unwrap();
+    b.transicionar(&did(dd), EstadoOrdem::Aberta, t(2)).unwrap();
+    let fill = |cid: &str, id: &str, lado, qtd: &str, em| autotrade_dominio::Fill {
+        venue: "binance".into(),
+        ambiente: Ambiente::Demo,
+        conta: conta.into(),
+        mercado: Mercado::Spot,
+        simbolo: Simbolo::novo("BTC", "USDT").unwrap(),
+        id_negocio: id.into(),
+        id_ordem: format!("o-{id}"),
+        client_order_id: ClientOrderId::novo(cid).unwrap(),
+        lado,
+        qtd: d(qtd),
+        preco: d("30"),
+        comissao: Decimal::ZERO,
+        ativo_comissao: "USDT".into(),
+        em: t(em),
+    };
+    b.registrar_fill(&fill(cid, &format!("{cid}-e"), LadoOrdem::Compra, "2", 3))
+        .unwrap();
+    b.transicionar(&did(dd), EstadoOrdem::Preenchida, t(4))
+        .unwrap();
+    b.registrar_fill(&fill(
+        "web_manual1",
+        &format!("{cid}-m1"),
+        LadoOrdem::Venda,
+        "0.5",
+        10,
+    ))
+    .unwrap();
+}
+
+#[test]
+fn operador_lista_e_libera_venda_manual() {
+    let p = pasta("liberar");
+    let cfg = config(&p.0, "");
+    let banco = p.0.join("conta.db");
+    let banco_txt = banco.display().to_string();
+    let base = [
+        "--config",
+        cfg.as_str(),
+        "operador",
+        "--banco",
+        banco_txt.as_str(),
+    ];
+    let rodar = |extra: &[&str]| {
+        let args: Vec<&str> = base.iter().copied().chain(extra.iter().copied()).collect();
+        autotrade(&p.0, &args, false, "")
+    };
+    let liberar = |qtd: &str, extra: &[&str]| {
+        let mut a = vec![
+            "liberar",
+            "--simbolo",
+            "BTC/USDT",
+            "--qtd",
+            qtd,
+            "--autor",
+            "dono",
+            "--motivo",
+            "vendi no app",
+        ];
+        a.extend_from_slice(extra);
+        rodar(&a)
+    };
+    {
+        let mut b = Banco::abrir(&banco).unwrap();
+        posicao_com_venda_manual(&mut b, "principal", "d1", "c1");
+        posicao_com_venda_manual(&mut b, "outra", "d2", "c2");
+    }
+    let o = rodar(&["vendas-manuais"]);
+    let (saida, erro) = texto(&o);
+    assert!(o.status.success(), "{erro}");
+    assert_eq!(saida.lines().count(), 2, "{saida}");
+    let l = saida.lines().find(|l| l.contains("| principal |")).unwrap();
+    assert!(l.contains("BTC/USDT | posição do robô 2"), "{l}");
+    assert!(l.contains("não liberado 0.5 | negócios c1-m1 (0.5)"), "{l}");
+
+    // duas contas: precisa escolher
+    let o = liberar("0.5", &[]);
+    assert!(!o.status.success());
+    assert!(
+        texto(&o).1.contains("escolha com --venue"),
+        "{}",
+        texto(&o).1
+    );
+    let o = liberar("0.5", &["--ambiente", "producao"]);
+    assert!(!o.status.success());
+    assert!(texto(&o).1.contains("nenhuma conta"), "{}", texto(&o).1);
+    // entradas inválidas
+    for (simbolo, qtd, msg) in [
+        ("BTCUSDT", "0.5", "símbolo inválido"),
+        ("BTC/USDT", "meio", "quantidade inválida"),
+    ] {
+        let o = rodar(&[
+            "liberar",
+            "--simbolo",
+            simbolo,
+            "--qtd",
+            qtd,
+            "--autor",
+            "dono",
+            "--motivo",
+            "x",
+            "--conta",
+            "principal",
+        ]);
+        assert!(!o.status.success());
+        assert!(texto(&o).1.contains(msg), "{}", texto(&o).1);
+    }
+    // mais que o vendido à mão
+    let o = liberar("0.6", &["--conta", "principal"]);
+    assert!(!o.status.success());
+    assert!(
+        texto(&o).1.contains("liberação recusada"),
+        "{}",
+        texto(&o).1
+    );
+
+    let o = liberar("0.5", &["--conta", "principal"]);
+    let (saida, erro) = texto(&o);
+    assert!(o.status.success(), "{erro}");
+    assert!(
+        saida.contains("binance/DEMO/principal BTC/USDT: 0.5 liberado")
+            || saida.contains("/principal BTC/USDT: 0.5 liberado"),
+        "{saida}"
+    );
+    assert!(saida.contains("orçamento devolvido 15"), "{saida}");
+    assert!(saida.contains("provas c1-m1 (0.5)"), "{saida}");
+
+    let o = rodar(&["vendas-manuais"]);
+    let (saida, _) = texto(&o);
+    assert_eq!(saida.lines().count(), 1, "{saida}");
+    assert!(saida.contains("| outra |"), "{saida}");
+
+    let b = Banco::abrir(&banco).unwrap();
+    let p1 = b
+        .posicoes_abertas("binance", Ambiente::Demo, "principal", Mercado::Spot)
+        .unwrap();
+    assert_eq!(p1[0].qtd, d("1.5"));
+    let l = b
+        .liberacoes("binance", Ambiente::Demo, "principal", Mercado::Spot)
+        .unwrap();
+    assert_eq!((l.len(), l[0].autor.as_str()), (1, "dono"));
+    assert!(
+        b.liberacoes("binance", Ambiente::Demo, "outra", Mercado::Spot)
+            .unwrap()
+            .is_empty()
+    );
+}

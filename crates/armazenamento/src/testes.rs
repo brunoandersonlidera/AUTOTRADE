@@ -1497,7 +1497,7 @@ fn banco_na_versao_3_sobe_e_marca_as_entradas_pelas_reservas() {
         .unwrap();
     }
     let mut b = Banco::abrir(&p.banco()).unwrap();
-    assert_eq!(b.versao_esquema().unwrap(), 7);
+    assert_eq!(b.versao_esquema().unwrap(), migracoes::ultima_versao());
     assert_eq!(reservado(&b).reservado, d("20"));
     b.registrar_fill(&venda("cs", "s1", "2")).unwrap();
     assert_eq!(res(&b, "a").devolvido, d("20"));
@@ -2258,4 +2258,222 @@ fn negocio_repetido_com_outros_valores_vira_alerta_e_o_gravado_vale() {
     ] {
         assert!(b.conexao().execute(sql, []).is_err(), "{sql}");
     }
+}
+
+// --- liberação de venda manual (R7b.D2) ------------------------------------------------------
+
+fn manual(id_negocio: &str, qtd: &str, em: i64) -> Fill {
+    Fill {
+        em: t(em),
+        ..venda("web_manual", id_negocio, qtd)
+    }
+}
+
+fn pedido_lib(qtd: &str) -> PedidoLiberacao {
+    PedidoLiberacao {
+        venue: "binance".into(),
+        ambiente: Ambiente::Demo,
+        conta: "principal".into(),
+        mercado: Mercado::Spot,
+        simbolo: btc(),
+        qtd: d(qtd),
+        autor: "bruno".into(),
+        motivo: "vendi 0,5 no app".into(),
+    }
+}
+
+fn livres(b: &Banco) -> Vec<(String, Decimal)> {
+    b.vendas_manuais_livres(
+        "binance",
+        Ambiente::Demo,
+        "principal",
+        Mercado::Spot,
+        &btc(),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|v| (v.id_negocio, v.livre))
+    .collect()
+}
+
+fn liberacoes(b: &Banco) -> Vec<Liberacao> {
+    b.liberacoes("binance", Ambiente::Demo, "principal", Mercado::Spot)
+        .unwrap()
+}
+
+#[test]
+fn liberar_venda_manual_tira_da_posicao_e_devolve_o_orcamento() {
+    let mut b = Banco::em_memoria().unwrap();
+    posicao(&mut b, "a", "ca", "2", "60");
+    b.registrar_fill(&manual("m1", "0.5", 10)).unwrap();
+    assert_eq!(
+        posicoes(&b)[0].qtd,
+        d("2"),
+        "venda manual não muda a posição"
+    );
+    assert_eq!(livres(&b), vec![("m1".to_owned(), d("0.5"))]);
+
+    let l = b.liberar_venda_manual(&pedido_lib("0.5"), t(20)).unwrap();
+    assert_eq!(l.qtd, d("0.5"));
+    assert_eq!(l.orcamento_devolvido, d("15"), "60 × 0,5 / 2");
+    assert_eq!(l.provas, vec![("m1".to_owned(), d("0.5"))]);
+    assert_eq!(liberacoes(&b), vec![l]);
+    assert_eq!(posicoes(&b)[0].qtd, d("1.5"));
+    assert_eq!(res(&b, "a").devolvido, d("15"));
+    assert_eq!(reservado(&b).reservado, d("45"));
+    assert_eq!(livres(&b), vec![("m1".to_owned(), Decimal::ZERO)]);
+
+    // a mesma venda não prova duas liberações
+    assert!(matches!(
+        b.liberar_venda_manual(&pedido_lib("0.1"), t(21)),
+        Err(ErroArmazenamento::LiberacaoRecusada(_))
+    ));
+    assert_eq!(liberacoes(&b).len(), 1);
+
+    // o robô vende o resto: a posição fecha e o orçamento volta inteiro
+    saida(&mut b, "s", "cs", "1.5");
+    b.registrar_fill(&venda("cs", "s1", "1.5")).unwrap();
+    assert!(posicoes(&b).is_empty());
+    assert_eq!(res(&b, "a").devolvido, d("60"));
+    assert_eq!(reservado(&b).reservado, Decimal::ZERO);
+    // a liberação antiga não tira nada de uma posição nova
+    posicao(&mut b, "a2", "ca2", "1", "30");
+    assert_eq!(posicoes(&b)[0].qtd, d("1"));
+}
+
+#[test]
+fn liberacao_usa_as_vendas_mais_antigas_primeiro() {
+    let mut b = Banco::em_memoria().unwrap();
+    posicao(&mut b, "a", "ca", "2", "60");
+    b.registrar_fill(&manual("m1", "0.3", 10)).unwrap();
+    b.registrar_fill(&manual("m2", "0.4", 11)).unwrap();
+    let l = b.liberar_venda_manual(&pedido_lib("0.5"), t(20)).unwrap();
+    assert_eq!(
+        l.provas,
+        vec![("m1".to_owned(), d("0.3")), ("m2".to_owned(), d("0.2"))]
+    );
+    assert_eq!(
+        livres(&b),
+        vec![("m1".to_owned(), d("0")), ("m2".to_owned(), d("0.2"))]
+    );
+    let l = b.liberar_venda_manual(&pedido_lib("0.2"), t(21)).unwrap();
+    assert_eq!(l.provas, vec![("m2".to_owned(), d("0.2"))]);
+    assert_eq!(posicoes(&b)[0].qtd, d("1.3"));
+    assert_eq!(liberacoes(&b).len(), 2);
+}
+
+#[test]
+fn liberacao_recusada_nao_grava_nada() {
+    let recusada = |b: &mut Banco, p: &PedidoLiberacao| {
+        let r = b.liberar_venda_manual(p, t(20));
+        assert!(
+            matches!(r, Err(ErroArmazenamento::LiberacaoRecusada(_))),
+            "{p:?}: {r:?}"
+        );
+        assert!(liberacoes(b).is_empty());
+    };
+    let mut b = Banco::em_memoria().unwrap();
+    b.registrar_fill(&manual("m0", "1", 10)).unwrap();
+    // sem posição do robô
+    recusada(&mut b, &pedido_lib("0.5"));
+    assert!(livres(&b).is_empty());
+
+    let mut b = Banco::em_memoria().unwrap();
+    posicao(&mut b, "a", "ca", "2", "60");
+    // venda manual antes da posição abrir (o histórico da conta), compra manual, venda do
+    // robô e venda de outra conta, ambiente ou mercado não provam nada
+    b.registrar_fill(&manual("antes", "1", 1)).unwrap();
+    b.registrar_fill(&Fill {
+        lado: LadoOrdem::Compra,
+        ..manual("compra", "1", 10)
+    })
+    .unwrap();
+    b.registrar_fill(&Fill {
+        conta: "outra".into(),
+        ..manual("outra-conta", "1", 10)
+    })
+    .unwrap();
+    b.registrar_fill(&Fill {
+        ambiente: Ambiente::Producao,
+        ..manual("outro-ambiente", "1", 10)
+    })
+    .unwrap();
+    b.registrar_fill(&Fill {
+        mercado: Mercado::Futuros,
+        ..manual("outro-mercado", "1", 10)
+    })
+    .unwrap();
+    assert!(livres(&b).is_empty(), "{:?}", livres(&b));
+    recusada(&mut b, &pedido_lib("0.5"));
+
+    b.registrar_fill(&manual("m1", "3", 10)).unwrap();
+    let mut p = pedido_lib("0.5");
+    p.autor = " ".into();
+    recusada(&mut b, &p);
+    let mut p = pedido_lib("0.5");
+    p.motivo = String::new();
+    recusada(&mut b, &p);
+    recusada(&mut b, &pedido_lib("0"));
+    recusada(&mut b, &pedido_lib("-1"));
+    let mut p = pedido_lib("0.5");
+    p.mercado = Mercado::Futuros;
+    recusada(&mut b, &p);
+    assert!(
+        matches!(b.liberar_venda_manual(&p, t(20)), Err(ErroArmazenamento::LiberacaoRecusada(m)) if m.contains("só spot"))
+    );
+    // mais que a posição do robô (2), mesmo com 3 vendidos à mão
+    recusada(&mut b, &pedido_lib("2.5"));
+    // saída do robô sem desfecho no símbolo
+    saida(&mut b, "s", "cs", "2");
+    recusada(&mut b, &pedido_lib("0.5"));
+    b.transicionar(&did("s"), EstadoOrdem::Cancelada, t(15))
+        .unwrap();
+    assert_eq!(posicoes(&b)[0].qtd, d("2"));
+    assert_eq!(res(&b, "a").devolvido, Decimal::ZERO);
+    // agora sim, e até a posição inteira
+    let l = b.liberar_venda_manual(&pedido_lib("2"), t(20)).unwrap();
+    assert_eq!(l.orcamento_devolvido, d("60"));
+    assert!(posicoes(&b).is_empty());
+}
+
+#[test]
+fn liberacao_e_suas_provas_sao_imutaveis() {
+    let mut b = Banco::em_memoria().unwrap();
+    posicao(&mut b, "a", "ca", "2", "60");
+    b.registrar_fill(&manual("m1", "0.5", 10)).unwrap();
+    b.liberar_venda_manual(&pedido_lib("0.5"), t(20)).unwrap();
+    for sql in [
+        "UPDATE liberacoes SET qtd = '9'",
+        "DELETE FROM liberacoes",
+        "UPDATE liberacao_fills SET qtd = '9'",
+        "DELETE FROM liberacao_fills",
+        "INSERT INTO liberacoes (venue, ambiente, conta, mercado, simbolo, qtd,
+             orcamento_devolvido, autor, motivo, criada_em)
+         VALUES ('binance', 'demo', 'principal', 'spot', 'BTC/USDT', '1', '0', ' ', 'x', 'y')",
+    ] {
+        assert!(b.conexao().execute(sql, []).is_err(), "{sql}");
+    }
+    assert_eq!(liberacoes(&b).len(), 1);
+}
+
+#[test]
+fn venda_do_robo_nao_prova_liberacao() {
+    let mut b = Banco::em_memoria().unwrap();
+    posicao(&mut b, "a", "ca", "2", "60");
+    // saída parcial do robô de 0,5, preenchida: é do robô, não é venda manual
+    saida(&mut b, "s", "cs", "0.5");
+    b.registrar_fill(&Fill {
+        em: t(10),
+        ..venda("cs", "s1", "0.5")
+    })
+    .unwrap();
+    b.transicionar(&did("s"), EstadoOrdem::Preenchida, t(11))
+        .unwrap();
+    assert_eq!(posicoes(&b)[0].qtd, d("1.5"));
+    assert!(livres(&b).is_empty(), "{:?}", livres(&b));
+    assert!(matches!(
+        b.liberar_venda_manual(&pedido_lib("0.5"), t(20)),
+        Err(ErroArmazenamento::LiberacaoRecusada(_))
+    ));
+    assert_eq!(posicoes(&b)[0].qtd, d("1.5"));
 }

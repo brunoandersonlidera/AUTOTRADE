@@ -20,8 +20,8 @@
 use autotrade_dominio::config::Timeframe;
 use autotrade_dominio::{Candle, ClientOrderId, Decimal, Simbolo};
 use autotrade_exchange::{
-    Cursor, ErroConsulta, ErroEnvio, Exchange, Fill, OrdemRemota, PedidoOrdem, RegrasSimbolo,
-    RespostaCancelamento, RespostaOrdem, Saldo,
+    Cursor, ErroConsulta, ErroEnvio, Exchange, Fill, OrdemAbertaConta, OrdemRemota, PedidoOrdem,
+    RegrasSimbolo, RespostaCancelamento, RespostaOrdem, Saldo,
 };
 
 use crate::http::{ClienteBinance, ErroBinance};
@@ -105,6 +105,13 @@ impl Exchange for ClienteBinance {
 
     fn ordens_abertas(&self, simbolo: &Simbolo) -> Result<Vec<OrdemRemota>, ErroConsulta> {
         self.ordens_abertas_do(simbolo)
+    }
+
+    fn ordens_abertas_da_conta(
+        &self,
+        simbolo: &Simbolo,
+    ) -> Result<Vec<OrdemAbertaConta>, ErroConsulta> {
+        self.ordens_abertas_da_conta_do(simbolo)
     }
 
     fn negocios(&self, simbolo: &Simbolo, desde: &Cursor) -> Result<Vec<Fill>, ErroConsulta> {

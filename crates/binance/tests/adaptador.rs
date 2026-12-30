@@ -617,6 +617,68 @@ fn ordem_aberta_que_o_robo_nao_entende_nao_some() {
 }
 
 #[test]
+fn ordens_abertas_da_conta_trazem_a_manual_de_qualquer_tipo_com_preco() {
+    let c = Cenario::novo();
+    let manual = com(
+        com(aberta("web_a1b2", "LIMIT", "NEW"), "price", json!("120.50")),
+        "side",
+        json!("SELL"),
+    );
+    c.responder(
+        "GET",
+        "/api/v3/openOrders",
+        ok(json!([aberta("lat1-abc", "MARKET", "NEW"), manual])),
+    );
+    let o = c.cliente().ordens_abertas_da_conta(&btc()).unwrap();
+    assert_eq!(o.len(), 2, "{o:?}");
+    assert_eq!(
+        (
+            o[0].client_order_id.as_str(),
+            o[0].tipo.as_str(),
+            o[0].preco
+        ),
+        ("lat1-abc", "MARKET", None)
+    );
+    assert_eq!(
+        (o[1].client_order_id.as_str(), o[1].tipo.as_str()),
+        ("web_a1b2", "LIMIT")
+    );
+    assert_eq!(
+        (o[1].lado, o[1].qtd, o[1].preco),
+        (LadoOrdem::Venda, d("0.002"), Some(d("120.50")))
+    );
+    assert!(
+        c.query("/api/v3/openOrders", 0)
+            .starts_with("symbol=BTCUSDT&recvWindow=")
+    );
+
+    // client id fora do padrão do robô também entra; símbolo, lado ou número errado é erro
+    let c = Cenario::novo();
+    c.responder(
+        "GET",
+        "/api/v3/openOrders",
+        ok(json!([aberta("id com espaço", "LIMIT", "NEW")])),
+    );
+    assert_eq!(
+        c.cliente().ordens_abertas_da_conta(&btc()).unwrap().len(),
+        1
+    );
+    for ruim in [
+        com(aberta("web_1", "LIMIT", "NEW"), "symbol", json!("ETHUSDT")),
+        com(aberta("web_1", "LIMIT", "NEW"), "side", json!("HOLD")),
+        com(aberta("web_1", "LIMIT", "NEW"), "price", json!("-1")),
+    ] {
+        let c = Cenario::novo();
+        c.responder("GET", "/api/v3/openOrders", ok(json!([ruim.clone()])));
+        let r = c.cliente().ordens_abertas_da_conta(&btc());
+        assert!(
+            matches!(r, Err(ErroConsulta::Indisponivel(_))),
+            "{ruim}: {r:?}"
+        );
+    }
+}
+
+#[test]
 fn saldos_da_conta() {
     let c = Cenario::novo();
     c.responder(

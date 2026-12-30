@@ -24,7 +24,9 @@
 //!
 //! [`ler_negocios`] lê, a cada ciclo, os negócios dos símbolos dados (o laço passa os que têm
 //! posição do robô) desde o cursor e grava os novos, inclusive os manuais (R7b.D1): é a prova
-//! de uma venda manual. Só lê.
+//! de uma venda manual. Lê também as ordens abertas da conta nesses símbolos e separa as que
+//! não são do robô (R7b.D2): uma venda manual pendente bloqueia o saldo e faria a venda de stop
+//! do robô ser recusada. Só lê e avisa.
 
 use std::time::Duration;
 
@@ -32,7 +34,7 @@ use autotrade_armazenamento::{Banco, IntencaoGravada, ResultadoConsulta};
 use autotrade_dominio::{
     Ambiente, DateTime, Decimal, DecisionId, EstadoOrdem, Intencao, Mercado, Simbolo, Utc,
 };
-use autotrade_exchange::{Cursor, ErroConsulta, Exchange, OrdemRemota};
+use autotrade_exchange::{Cursor, ErroConsulta, Exchange, OrdemAbertaConta, OrdemRemota};
 
 use crate::ErroMotor;
 
@@ -449,6 +451,8 @@ fn ler_simbolo(
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RelatorioLeitura {
     pub fills_novos: usize,
+    /// Ordens vivas na conta que não são de intenção do robô (R7b.D2): alerta para o operador.
+    pub ordens_manuais: Vec<OrdemAbertaConta>,
     /// Símbolos cuja leitura falhou (ficam para o próximo ciclo).
     pub falhas: Vec<(Simbolo, String)>,
     /// Um limite de taxa interrompeu a leitura.
@@ -480,16 +484,51 @@ pub fn ler_negocios(
         match ler_simbolo(banco, exchange, &c, s, agora)? {
             Ok(n) => rel.fills_novos += n,
             Err(e) => {
-                let limite = matches!(e, ErroConsulta::LimiteTaxa { .. });
-                rel.falhas.push((s.clone(), e.to_string()));
-                if limite {
-                    rel.interrompido = true;
+                if rel.falhou(s, "negócios", e) {
+                    break;
+                }
+            }
+        }
+        match exchange.ordens_abertas_da_conta(s) {
+            Ok(v) => {
+                for o in v {
+                    if !e_do_robo(banco, &c, &o)? {
+                        rel.ordens_manuais.push(o);
+                    }
+                }
+            }
+            Err(e) => {
+                if rel.falhou(s, "ordens abertas", e) {
                     break;
                 }
             }
         }
     }
     Ok(rel)
+}
+
+impl RelatorioLeitura {
+    /// Anota a falha; `true` se ela interrompe a leitura (limite de taxa).
+    fn falhou(&mut self, s: &Simbolo, o_que: &str, e: ErroConsulta) -> bool {
+        let limite = matches!(e, ErroConsulta::LimiteTaxa { .. });
+        self.falhas.push((s.clone(), format!("{o_que}: {e}")));
+        self.interrompido |= limite;
+        limite
+    }
+}
+
+/// A ordem aberta é de uma intenção do robô nesta conta?
+fn e_do_robo(
+    banco: &Banco,
+    c: &ContaNegocios<'_>,
+    o: &OrdemAbertaConta,
+) -> Result<bool, ErroMotor> {
+    let Ok(cid) = autotrade_dominio::ClientOrderId::novo(o.client_order_id.as_str()) else {
+        return Ok(false);
+    };
+    Ok(banco
+        .intencao_por_client_id(c.venue, c.ambiente, c.conta, c.mercado, &cid)?
+        .is_some())
 }
 
 #[cfg(test)]

@@ -29,8 +29,8 @@ use autotrade_dominio::{
     ClientOrderId, DateTime, Decimal, Fill, LadoOrdem, Mercado, Simbolo, TipoOrdem,
 };
 use autotrade_exchange::{
-    Cursor, ErroConsulta, ErroEnvio, EstadoRemoto, OrdemRemota, PedidoOrdem, RespostaCancelamento,
-    RespostaOrdem, Saldo,
+    Cursor, ErroConsulta, ErroEnvio, EstadoRemoto, OrdemAbertaConta, OrdemRemota, PedidoOrdem,
+    RespostaCancelamento, RespostaOrdem, Saldo,
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -59,6 +59,9 @@ struct OrdemBruta {
     orig_client_order_id: Option<String>,
     orig_qty: String,
     executed_qty: String,
+    /// Preço limite; `"0.00000000"` em ordem a mercado.
+    #[serde(default)]
+    price: Option<String>,
     status: String,
     #[serde(rename = "type")]
     tipo: String,
@@ -213,6 +216,32 @@ fn conferir(
         qtd,
         qtd_executada,
         estado,
+    })
+}
+
+/// Ordem aberta de qualquer tipo, para o alerta de ordem manual (R7b.D2): confere o símbolo,
+/// o lado e os números; o client id e o tipo ficam como vieram.
+fn aberta_da_conta(b: &OrdemBruta, simbolo: &Simbolo) -> Result<OrdemAbertaConta, String> {
+    let nome = nome_binance(simbolo);
+    if b.symbol != nome {
+        return Err(format!("símbolo {} em vez de {nome}", b.symbol));
+    }
+    let lado = lado(&b.side).ok_or_else(|| format!("lado {:?}", b.side))?;
+    let qtd = decimal(&b.orig_qty, "origQty")?;
+    let qtd_executada = decimal(&b.executed_qty, "executedQty")?;
+    let preco = match &b.price {
+        Some(p) => Some(decimal(p, "price")?).filter(|v| *v > Decimal::ZERO),
+        None => None,
+    };
+    Ok(OrdemAbertaConta {
+        client_order_id: b.client_order_id.clone(),
+        id_externo: b.order_id.to_string(),
+        simbolo: simbolo.clone(),
+        lado,
+        tipo: b.tipo.clone(),
+        qtd,
+        qtd_executada,
+        preco,
     })
 }
 
@@ -413,13 +442,8 @@ impl ClienteBinance {
         &self,
         simbolo: &Simbolo,
     ) -> Result<Vec<OrdemRemota>, ErroConsulta> {
-        let caminho = "/api/v3/openOrders";
         let nome = nome_binance(simbolo);
-        let brutas: Vec<OrdemBruta> = ler_consulta(
-            caminho,
-            self.assinado(Method::GET, caminho, &[("symbol", nome.clone())]),
-        )
-        .map_err(|e| erro_consulta(e, simbolo))?;
+        let brutas = self.brutas_abertas(simbolo)?;
         let mut ordens = Vec::with_capacity(brutas.len());
         for b in &brutas {
             let o = conferir(b, simbolo, None, CampoId::Ordem)
@@ -432,6 +456,37 @@ impl ClienteBinance {
                 )));
             }
             self.guardar_id(&nome, b.order_id, &o.client_order_id);
+            ordens.push(o);
+        }
+        Ok(ordens)
+    }
+
+    /// `GET /api/v3/openOrders?symbol=` (peso 6), sem conversão.
+    fn brutas_abertas(&self, simbolo: &Simbolo) -> Result<Vec<OrdemBruta>, ErroConsulta> {
+        let caminho = "/api/v3/openOrders";
+        ler_consulta(
+            caminho,
+            self.assinado(Method::GET, caminho, &[("symbol", nome_binance(simbolo))]),
+        )
+        .map_err(|e| erro_consulta(e, simbolo))
+    }
+
+    /// Todas as ordens vivas do símbolo, de qualquer tipo (R7b.D2), só para o alerta de ordem
+    /// manual aberta. O `clientOrderId` válido entra no cache dos negócios.
+    pub(crate) fn ordens_abertas_da_conta_do(
+        &self,
+        simbolo: &Simbolo,
+    ) -> Result<Vec<OrdemAbertaConta>, ErroConsulta> {
+        let nome = nome_binance(simbolo);
+        let mut ordens = Vec::new();
+        for b in &self.brutas_abertas(simbolo)? {
+            let o = aberta_da_conta(b, simbolo)
+                .map_err(|m| ErroConsulta::Indisponivel(format!("ordens abertas: {m}")))?;
+            if let Ok(cid) = ClientOrderId::novo(b.client_order_id.as_str())
+                && b.order_id >= 0
+            {
+                self.guardar_id(&nome, b.order_id, &cid);
+            }
             ordens.push(o);
         }
         Ok(ordens)

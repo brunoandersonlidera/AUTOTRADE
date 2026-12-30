@@ -1447,7 +1447,7 @@ fn venda_incerta_cujo_negocio_aparece_na_leitura_zera_a_posicao_sem_vender_de_no
 }
 
 #[test]
-fn negocio_de_outra_venue_ou_conta_nao_e_gravado() {
+fn negocio_de_outra_venue_conta_ambiente_ou_mercado_nao_e_gravado() {
     let f = falsa();
     let cfg = config("binance");
     let mut b = Banco::em_memoria().unwrap();
@@ -1460,7 +1460,145 @@ fn negocio_de_outra_venue_ou_conta_nao_e_gravado() {
     f.negocio_manual(&btc(), LadoOrdem::Venda, d("0.5"))
         .unwrap();
     f.definir_conta("binance", "principal");
+    f.definir_ambiente(Ambiente::Producao);
+    f.negocio_manual(&btc(), LadoOrdem::Venda, d("0.5"))
+        .unwrap();
+    f.definir_ambiente(Ambiente::Demo);
+    f.negocio_manual_no_mercado(&btc(), LadoOrdem::Venda, d("0.5"), Mercado::Futuros)
+        .unwrap();
     let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
     assert_eq!(r.negocios.fills_novos, 0);
     assert_eq!(b.total_fills().unwrap(), antes);
+}
+
+// --- ordens manuais abertas e liberação de venda manual (R7b.D2) ------------------------------
+
+#[test]
+fn ordem_manual_aberta_vira_alerta_e_o_robo_nao_mexe_nela() {
+    let f = falsa();
+    let cfg = config("binance");
+    let mut b = Banco::em_memoria().unwrap();
+    ciclo(&cfg, &mut b, &f, depois(0));
+    // a venda do stop fica PARCIAL: é ordem viva do robô e não é alerta
+    f.programar(Comportamento::AceitarParcial { qtd: d("1") });
+    f.definir_preco(&btc(), d("100"));
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
+    assert_eq!(saidas(&r).len(), 1);
+    let m = f.ordem_manual_aberta(&btc(), LadoOrdem::Venda, "LIMIT", d("0.5"), Some(d("120")));
+    // símbolo sem posição do robô não é lido
+    f.ordem_manual_aberta(&eth(), LadoOrdem::Venda, "LIMIT", d("1"), Some(d("9")));
+    let (criadas, canceladas) = (
+        f.chamadas(Metodo::CriarOrdem),
+        f.chamadas(Metodo::CancelarOrdem),
+    );
+
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(10));
+    assert_eq!(
+        r.negocios.ordens_manuais,
+        vec![m.clone()],
+        "{:?}",
+        r.negocios
+    );
+    assert!(r.negocios.falhas.is_empty());
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), criadas);
+    assert_eq!(f.chamadas(Metodo::CancelarOrdem), canceladas);
+    // o alerta se repete enquanto a ordem estiver aberta
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(15));
+    assert_eq!(r.negocios.ordens_manuais, vec![m.clone()]);
+    f.fechar_ordem_manual(&m.client_order_id);
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(20));
+    assert!(r.negocios.ordens_manuais.is_empty());
+}
+
+#[test]
+fn falha_nas_ordens_abertas_e_anotada_e_so_o_limite_interrompe() {
+    let f = falsa_dois();
+    let mut cfg = config("binance");
+    cfg.pares = vec![btc(), eth()];
+    let mut b = Banco::em_memoria().unwrap();
+    ciclo(&cfg, &mut b, &f, depois(0));
+    assert_eq!(posicoes(&b, "binance").len(), 2);
+    let m = f.ordem_manual_aberta(&eth(), LadoOrdem::Venda, "LIMIT", d("1"), Some(d("200")));
+
+    f.limitar_ordens_abertas(1);
+    let antes = f.chamadas(Metodo::Negocios);
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
+    assert!(r.negocios.interrompido);
+    assert_eq!(r.negocios.falhas.len(), 1);
+    assert_eq!(r.negocios.falhas[0].0, btc());
+    assert!(
+        r.negocios.falhas[0].1.starts_with("ordens abertas: "),
+        "{:?}",
+        r.negocios
+    );
+    assert_eq!(f.chamadas(Metodo::Negocios) - antes, 1, "ETH nem é lido");
+    assert!(r.negocios.ordens_manuais.is_empty());
+
+    f.falhar_ordens_abertas(1);
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(10));
+    assert!(!r.negocios.interrompido);
+    assert_eq!(r.negocios.falhas.len(), 1);
+    assert_eq!(r.negocios.ordens_manuais, vec![m]);
+
+    // negócios falhando não impedem ler as ordens abertas do mesmo símbolo
+    f.falhar_negocios(2);
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(15));
+    assert_eq!(r.negocios.falhas.len(), 2);
+    assert!(
+        r.negocios
+            .falhas
+            .iter()
+            .all(|(_, e)| e.starts_with("negócios: "))
+    );
+    assert_eq!(r.negocios.ordens_manuais.len(), 1);
+}
+
+#[test]
+fn venda_manual_e_avisada_ate_liberar_e_a_venda_do_stop_respeita_a_liberacao() {
+    let f = falsa();
+    let cfg = config("binance");
+    let mut b = Banco::em_memoria().unwrap();
+    ciclo(&cfg, &mut b, &f, depois(0));
+    assert!(
+        ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(1))
+            .vendas_manuais
+            .is_empty()
+    );
+    f.negocio_manual(&btc(), LadoOrdem::Venda, d("0.5"))
+        .unwrap();
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(5));
+    assert_eq!(r.vendas_manuais, vec![(btc(), d("0.5"))]);
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(10));
+    assert_eq!(
+        r.vendas_manuais,
+        vec![(btc(), d("0.5"))],
+        "avisa até liberar"
+    );
+
+    let l = b
+        .liberar_venda_manual(
+            &autotrade_armazenamento::PedidoLiberacao {
+                venue: "binance".into(),
+                ambiente: Ambiente::Demo,
+                conta: "principal".into(),
+                mercado: Mercado::Spot,
+                simbolo: btc(),
+                qtd: d("0.5"),
+                autor: "operador".into(),
+                motivo: "vendi no app".into(),
+            },
+            depois(0) + Duration::minutes(11),
+        )
+        .unwrap();
+    assert_eq!(l.orcamento_devolvido, d("0.5") * d("107"));
+    let resto = d(QTD) - d("0.5");
+    assert_eq!(posicoes(&b, "binance")[0].qtd, resto);
+
+    // o stop vende só o que ainda é do robô
+    f.definir_preco(&btc(), d("103.79"));
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(15));
+    assert!(r.vendas_manuais.is_empty());
+    let s = saidas(&r);
+    assert_eq!((s.len(), s[0].0, s[0].1), (1, MotivoSaida::Stop, resto));
+    assert!(posicoes(&b, "binance").is_empty());
 }
