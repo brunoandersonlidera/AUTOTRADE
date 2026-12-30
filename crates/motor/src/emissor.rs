@@ -12,6 +12,9 @@
 //!
 //! Se o processo cair entre o envio e a gravação da resposta, a intenção fica em `EM_ENVIO` e
 //! o reconciliador (R4.D4) a resolve consultando por `client_order_id`.
+//!
+//! O cancelamento ([`cancelar`], R8.D3) segue a mesma regra: a tentativa é gravada antes da
+//! rede, uma por intenção, e nunca se repete; o desfecho incerto fica para o acompanhamento.
 
 use autotrade_armazenamento::{
     Banco, ErroArmazenamento, ExposicaoReservada, NovaReserva, Protecao, ResultadoEnvio,
@@ -141,6 +144,63 @@ pub fn decisao_stop_corretora(entrada: &Decisao) -> Result<Decisao, ErroMotor> {
         finalidade: Finalidade::StopCorretora,
         ..entrada.clone()
     })
+}
+
+/// A decisão de um `decision_id` derivado por [`decision_id`] (o inverso dela). Serve para
+/// derivar o stop de uma entrada já gravada, que guarda o id e não a decisão.
+pub fn decisao_de(d: &DecisionId) -> Result<Decisao, ErroMotor> {
+    let invalido = || ErroMotor::DecisaoInvalida(format!("decision_id {:?}", d.como_str()));
+    let partes: Vec<&str> = d.como_str().split('|').collect();
+    let [
+        versao,
+        ambiente,
+        conta,
+        mercado,
+        simbolo,
+        candle,
+        lado,
+        finalidade,
+    ] = partes[..]
+    else {
+        return Err(invalido());
+    };
+    if versao != VERSAO_DERIVACAO {
+        return Err(invalido());
+    }
+    let decisao = Decisao {
+        ambiente: match ambiente {
+            "demo" => Ambiente::Demo,
+            "producao" => Ambiente::Producao,
+            _ => return Err(invalido()),
+        },
+        conta: conta.to_owned(),
+        mercado: match mercado {
+            "spot" => Mercado::Spot,
+            "futuros" => Mercado::Futuros,
+            _ => return Err(invalido()),
+        },
+        simbolo: simbolo.parse().map_err(|_| invalido())?,
+        candle_em: DateTime::parse_from_rfc3339(candle)
+            .map_err(|_| invalido())?
+            .with_timezone(&Utc),
+        lado: match lado {
+            "compra" => LadoOrdem::Compra,
+            "venda" => LadoOrdem::Venda,
+            _ => return Err(invalido()),
+        },
+        finalidade: match finalidade {
+            "entrada" => Finalidade::Entrada,
+            "saida" => Finalidade::Saida,
+            "stop" => Finalidade::Stop,
+            "stop_corretora" => Finalidade::StopCorretora,
+            _ => return Err(invalido()),
+        },
+    };
+    // Só o que a derivação produziria de volta (instante com ms, símbolo no formato canônico).
+    if decision_id(&decisao)? != *d {
+        return Err(invalido());
+    }
+    Ok(decisao)
 }
 
 /// Tudo o que o emissor precisa para uma ordem.
@@ -280,6 +340,126 @@ pub fn emitir_entrada<E: std::fmt::Display>(
     match preparar_com(banco, venue, pedido, agora, gravar)? {
         Preparo::Pronta(i) => enviar(banco, exchange, &i, agora),
         Preparo::JaExistia(r) => Ok(r),
+    }
+}
+
+/// Como [`emitir`], para o **stop na corretora** de uma entrada de futuros (R8.D3): grava a
+/// intenção com o vínculo à entrada (`Banco::inserir_stop_da_entrada`, que confere lado,
+/// disparo, `reduceOnly` e quantidade) e envia uma vez. Recusa do armazenamento →
+/// [`ResultadoEmissao::Recusada`], nada gravado. Um stop já gravado em `PREPARADA` (queda antes
+/// do envio) é retomado; em qualquer outro estado, `JaExistia`.
+pub fn emitir_stop_corretora(
+    banco: &mut Banco,
+    exchange: &dyn Exchange,
+    venue: &str,
+    entrada: &DecisionId,
+    pedido: &PedidoEmissao,
+    agora: DateTime<Utc>,
+) -> Result<ResultadoEmissao, ErroMotor> {
+    if pedido.decisao.finalidade != Finalidade::StopCorretora {
+        return Err(ErroMotor::DecisaoInvalida(
+            "emitir_stop_corretora só para finalidade StopCorretora".into(),
+        ));
+    }
+    let gravar = |b: &mut Banco, i: &Intencao| match b.inserir_stop_da_entrada(venue, entrada, i) {
+        Ok(()) => Ok(Ok(())),
+        Err(ErroArmazenamento::StopRecusado(m)) => {
+            // O mesmo stop já gravado: retomada (ou nada a fazer), não recusa.
+            match b.intencao(i.decision_id())? {
+                Some(_) => Err(ErroArmazenamento::Duplicada(m)),
+                None => Ok(Err(m)),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    match preparar_com(banco, venue, pedido, agora, gravar)? {
+        Preparo::Pronta(i) => enviar(banco, exchange, &i, agora),
+        Preparo::JaExistia(r) => Ok(r),
+    }
+}
+
+/// O que aconteceu com o cancelamento.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultadoCancelamento {
+    /// A corretora cancelou; a intenção foi para o estado que ela devolveu.
+    Cancelada { estado: EstadoOrdem },
+    /// Recusa da corretora (ex.: a ordem já executou): o acompanhamento vê o desfecho.
+    Rejeitada { codigo: i64, motivo: String },
+    /// Sem saber se cancelou: o acompanhamento vê o desfecho.
+    Incerta { motivo: String },
+    /// Limite de taxa: nada foi enviado, e o robô não tenta de novo.
+    NaoEnviada { tentar_apos: std::time::Duration },
+    /// Já houve uma tentativa: nenhuma chamada à corretora.
+    JaTentado,
+}
+
+/// Cancela a ordem da intenção pelo `client_order_id` dela (nunca outra ordem do símbolo, nunca
+/// "todas as abertas"). Grava a tentativa antes da rede, uma por intenção, e faz no máximo uma
+/// chamada a `cancelar_ordem` em qualquer número de chamadas, processos ou reinícios.
+pub fn cancelar(
+    banco: &mut Banco,
+    exchange: &dyn Exchange,
+    venue: &str,
+    did: &DecisionId,
+    agora: DateTime<Utc>,
+) -> Result<ResultadoCancelamento, ErroMotor> {
+    let g = banco
+        .intencao(did)?
+        .ok_or_else(|| ErroArmazenamento::NaoEncontrada(did.como_str().to_owned()))?;
+    if g.venue != venue {
+        return Err(ErroMotor::DecisaoInvalida(format!(
+            "{} é da venue {}, não de {venue}",
+            did.como_str(),
+            g.venue
+        )));
+    }
+    match banco.iniciar_cancelamento(did, agora) {
+        Ok(()) => {}
+        Err(ErroArmazenamento::Duplicada(_)) => return Ok(ResultadoCancelamento::JaTentado),
+        Err(e) => return Err(e.into()),
+    }
+    let i = &g.intencao;
+    match exchange.cancelar_ordem(i.simbolo(), i.client_order_id()) {
+        Ok(r) => {
+            if r.ordem.client_order_id != *i.client_order_id() || r.ordem.simbolo != *i.simbolo() {
+                banco.concluir_cancelamento(
+                    did,
+                    ResultadoEnvio::Desconhecido,
+                    "resposta de outra ordem",
+                    agora,
+                )?;
+                return Ok(ResultadoCancelamento::Incerta {
+                    motivo: "resposta de outra ordem".into(),
+                });
+            }
+            banco.concluir_cancelamento(did, ResultadoEnvio::Aceita, "", agora)?;
+            let destino = r.ordem.estado.estado_local();
+            let atual = banco
+                .intencao(did)?
+                .map(|g| g.intencao.estado())
+                .unwrap_or(destino);
+            if atual != destino && atual.pode_ir_para(destino) {
+                banco.transicionar(did, destino, agora)?;
+            }
+            Ok(ResultadoCancelamento::Cancelada { estado: destino })
+        }
+        Err(ErroEnvio::Rejeitada { codigo, motivo }) => {
+            banco.concluir_cancelamento(did, ResultadoEnvio::Rejeitada, &motivo, agora)?;
+            Ok(ResultadoCancelamento::Rejeitada { codigo, motivo })
+        }
+        Err(ErroEnvio::ResultadoDesconhecido(motivo)) => {
+            banco.concluir_cancelamento(did, ResultadoEnvio::Desconhecido, &motivo, agora)?;
+            Ok(ResultadoCancelamento::Incerta { motivo })
+        }
+        Err(ErroEnvio::LimiteTaxa { tentar_apos }) => {
+            banco.concluir_cancelamento(
+                did,
+                ResultadoEnvio::LimiteTaxa,
+                &format!("tentar após {tentar_apos:?}"),
+                agora,
+            )?;
+            Ok(ResultadoCancelamento::NaoEnviada { tentar_apos })
+        }
     }
 }
 

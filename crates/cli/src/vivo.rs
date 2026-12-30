@@ -184,6 +184,9 @@ pub fn config_robo(
         moeda_cotacao: cfg.moeda_cotacao.clone(),
         timeframe: cfg.timeframe,
         estrategia: EmaCross::de_config(&cfg.estrategia)?,
+        // Futuros ao vivo continuam recusados na CLI (R8.D4).
+        mercado: Mercado::Spot,
+        alavancagem: 1,
         risco: perfil.risco.clone(),
         politica: PoliticaRisco::nova(versao_politica(&perfil)).com_venue(venue, limites),
         reconciliacao: ParametrosReconciliacao {
@@ -388,6 +391,26 @@ pub fn resumo_ciclo(rel: &RelatorioCiclo) -> Vec<String> {
             valores_fill(&d.recebido)
         ));
     }
+    for (s, a) in &rel.alertas {
+        v.push(format!("ALERTA: {s}: {a}"));
+    }
+    if rel.fundings_novos > 0 {
+        v.push(format!("funding: {} pagamentos novos", rel.fundings_novos));
+    }
+    for (recebido, gravado) in &rel.fundings_divergentes {
+        v.push(format!(
+            "ALERTA: funding {} de {} repetido com valores diferentes (gravado {} {} em {}; \
+             recebido {} {} em {}); vale o gravado",
+            gravado.id_externo,
+            gravado.simbolo,
+            gravado.valor,
+            gravado.ativo,
+            gravado.em,
+            recebido.valor,
+            recebido.ativo,
+            recebido.em
+        ));
+    }
     for e in &rel.eventos {
         v.push(match e {
             Evento::Saida {
@@ -412,6 +435,15 @@ pub fn resumo_ciclo(rel: &RelatorioCiclo) -> Vec<String> {
                     .unwrap_or_default()
             ),
             Evento::Ignorado { simbolo, motivo } => format!("{simbolo}: {motivo}"),
+            Evento::StopCorretora {
+                simbolo,
+                qtd,
+                disparo,
+                resultado,
+            } => format!("{simbolo}: stop na corretora {qtd} a {disparo}: {resultado:?}"),
+            Evento::CancelamentoStop { simbolo, resultado } => {
+                format!("{simbolo}: cancelamento do stop na corretora: {resultado:?}")
+            }
         });
     }
     v
@@ -1091,5 +1123,72 @@ mod testes {
             "{linhas:?}"
         );
         assert!(resumo_ciclo(&RelatorioCiclo::default()).is_empty());
+    }
+
+    #[test]
+    fn resumo_mostra_os_alertas_de_futuros_e_o_funding_divergente() {
+        use autotrade_dominio::{EstadoOrdem, Funding};
+        use autotrade_motor::{ResultadoCancelamento, ResultadoEmissao};
+
+        let btc = Simbolo::novo("BTC", "USDT").unwrap();
+        let pago = |valor: &str| Funding {
+            venue: "binance-futuros".to_owned(),
+            ambiente: Ambiente::Demo,
+            conta: "principal".to_owned(),
+            simbolo: btc.clone(),
+            id_externo: "f-1".to_owned(),
+            valor: d(valor),
+            ativo: "USDT".to_owned(),
+            em: chrono::DateTime::UNIX_EPOCH,
+        };
+        let did = DecisionId::novo("x").unwrap();
+        let rel = RelatorioCiclo {
+            alertas: vec![(btc.clone(), "posição sem stop aceito".to_owned())],
+            fundings_novos: 3,
+            fundings_divergentes: vec![(pago("-0.5"), pago("-0.4"))],
+            eventos: vec![
+                Evento::StopCorretora {
+                    simbolo: btc.clone(),
+                    qtd: d("2"),
+                    disparo: d("97"),
+                    resultado: ResultadoEmissao::Bloqueada { decision_id: did },
+                },
+                Evento::CancelamentoStop {
+                    simbolo: btc.clone(),
+                    resultado: ResultadoCancelamento::Cancelada {
+                        estado: EstadoOrdem::Cancelada,
+                    },
+                },
+            ],
+            ..RelatorioCiclo::default()
+        };
+        let linhas = resumo_ciclo(&rel);
+        assert!(
+            linhas.contains(&"ALERTA: BTC/USDT: posição sem stop aceito".to_owned()),
+            "{linhas:?}"
+        );
+        assert!(
+            linhas.contains(&"funding: 3 pagamentos novos".to_owned()),
+            "{linhas:?}"
+        );
+        let f = linhas
+            .iter()
+            .find(|l| l.starts_with("ALERTA: funding f-1 de BTC/USDT"))
+            .unwrap();
+        assert!(f.contains("gravado -0.4 USDT"), "{f}");
+        assert!(f.contains("recebido -0.5 USDT"), "{f}");
+        assert!(f.ends_with("vale o gravado"), "{f}");
+        assert!(
+            linhas
+                .iter()
+                .any(|l| l.starts_with("BTC/USDT: stop na corretora 2 a 97: Bloqueada")),
+            "{linhas:?}"
+        );
+        assert!(
+            linhas
+                .iter()
+                .any(|l| l.starts_with("BTC/USDT: cancelamento do stop na corretora: Cancelada")),
+            "{linhas:?}"
+        );
     }
 }

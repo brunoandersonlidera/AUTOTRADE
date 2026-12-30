@@ -2622,7 +2622,7 @@ fn banco_na_versao_8_sobe_para_a_9_sem_perder_razao_nem_divergencias() {
         .unwrap();
     }
     let mut b = Banco::abrir(&p.banco()).unwrap();
-    assert_eq!(b.versao_esquema().unwrap(), 9);
+    assert_eq!(b.versao_esquema().unwrap(), migracoes::ultima_versao());
     let ids: Vec<(i64, Option<i64>)> = b
         .conn
         .prepare("SELECT id, estorno_de FROM lancamentos ORDER BY id")
@@ -3122,6 +3122,85 @@ fn funding_e_gravado_uma_vez_com_lancamento_e_nao_muda() {
         Err(ErroArmazenamento::Invalida(_))
     ));
     for sql in ["UPDATE funding SET valor = '0'", "DELETE FROM funding"] {
+        assert!(b.conn.execute(sql, []).is_err(), "{sql}");
+    }
+}
+
+// --- R8.D3: tentativa de cancelamento ------------------------------------------------------------
+
+#[test]
+fn cancelamento_e_uma_tentativa_por_intencao_e_so_de_ordem_viva() {
+    let mut b = Banco::em_memoria().unwrap();
+    assert!(matches!(
+        b.iniciar_cancelamento(&did("nada"), t(1)),
+        Err(ErroArmazenamento::NaoEncontrada(_))
+    ));
+    b.inserir_intencao(
+        "binance",
+        &stop_f("s1", "cs1", LadoOrdem::Venda, "1", "90"),
+        None,
+    )
+    .unwrap();
+    // PREPARADA e EM_ENVIO não se cancelam (nada aceito ainda).
+    assert!(matches!(
+        b.iniciar_cancelamento(&did("s1"), t(1)),
+        Err(ErroArmazenamento::Invalida(_))
+    ));
+    b.iniciar_envio(&did("s1"), t(1)).unwrap();
+    assert!(b.iniciar_cancelamento(&did("s1"), t(1)).is_err());
+    b.transicionar(&did("s1"), EstadoOrdem::Aberta, t(2))
+        .unwrap();
+    assert_eq!(b.tentativa_cancelamento(&did("s1")).unwrap(), None);
+    b.iniciar_cancelamento(&did("s1"), t(3)).unwrap();
+    assert!(matches!(
+        b.iniciar_cancelamento(&did("s1"), t(4)),
+        Err(ErroArmazenamento::Duplicada(_))
+    ));
+    let aberta = b.tentativa_cancelamento(&did("s1")).unwrap().unwrap();
+    assert_eq!((aberta.iniciada_em, aberta.resultado), (t(3), None));
+    b.concluir_cancelamento(&did("s1"), ResultadoEnvio::Desconhecido, "timeout", t(5))
+        .unwrap();
+    assert!(matches!(
+        b.concluir_cancelamento(&did("s1"), ResultadoEnvio::Aceita, "", t(6)),
+        Err(ErroArmazenamento::NaoEncontrada(_))
+    ));
+    let feita = b.tentativa_cancelamento(&did("s1")).unwrap().unwrap();
+    assert_eq!(feita.resultado, Some(ResultadoEnvio::Desconhecido));
+    assert_eq!(feita.detalhe.as_deref(), Some("timeout"));
+    assert_eq!(feita.concluida_em, Some(t(5)));
+    assert_eq!(
+        estado(&b, "s1"),
+        EstadoOrdem::Aberta,
+        "o estado não muda aqui"
+    );
+    // Depois de cancelada, a segunda tentativa continua sendo `Duplicada`.
+    b.transicionar(&did("s1"), EstadoOrdem::Cancelada, t(7))
+        .unwrap();
+    assert!(matches!(
+        b.iniciar_cancelamento(&did("s1"), t(8)),
+        Err(ErroArmazenamento::Duplicada(_))
+    ));
+    // Ordem já executada também não se cancela.
+    b.inserir_intencao(
+        "binance",
+        &stop_f("s2", "cs2", LadoOrdem::Venda, "1", "90"),
+        None,
+    )
+    .unwrap();
+    b.iniciar_envio(&did("s2"), t(1)).unwrap();
+    b.transicionar(&did("s2"), EstadoOrdem::Aberta, t(2))
+        .unwrap();
+    b.transicionar(&did("s2"), EstadoOrdem::Preenchida, t(3))
+        .unwrap();
+    assert!(matches!(
+        b.iniciar_cancelamento(&did("s2"), t(4)),
+        Err(ErroArmazenamento::Invalida(_))
+    ));
+    assert_eq!(b.tentativa_cancelamento(&did("s2")).unwrap(), None);
+    for sql in [
+        "DELETE FROM tentativas_cancelamento",
+        "UPDATE tentativas_cancelamento SET resultado = 'ACEITA'",
+    ] {
         assert!(b.conn.execute(sql, []).is_err(), "{sql}");
     }
 }

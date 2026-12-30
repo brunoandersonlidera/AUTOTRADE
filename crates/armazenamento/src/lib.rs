@@ -760,6 +760,112 @@ impl Banco {
         Ok(v)
     }
 
+    /// Grava a tentativa de cancelamento da intenção, antes de chamar a corretora (R8.D3). Uma
+    /// por intenção: a segunda é `Duplicada`, e quem chama não cancela de novo. Só para ordem
+    /// viva (`ABERTA` ou `PARCIAL`); o estado não muda aqui.
+    pub fn iniciar_cancelamento(&mut self, d: &DecisionId, em: DateTime<Utc>) -> Res<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let achada: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, estado FROM intencoes WHERE decision_id = ?1",
+                [d.como_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((id, estado)) = achada else {
+            return Err(ErroArmazenamento::NaoEncontrada(d.como_str().to_owned()));
+        };
+        // A tentativa que já houve vale antes do estado: depois de cancelada, a resposta
+        // continua sendo "já tentado".
+        let ja: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM tentativas_cancelamento WHERE intencao_id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if ja {
+            return Err(ErroArmazenamento::Duplicada(format!(
+                "cancelamento de {}",
+                d.como_str()
+            )));
+        }
+        if !matches!(
+            texto::ler_estado(&estado)?,
+            EstadoOrdem::Aberta | EstadoOrdem::Parcial
+        ) {
+            return Err(ErroArmazenamento::Invalida(
+                "só se cancela ordem ABERTA ou PARCIAL",
+            ));
+        }
+        tx.execute(
+            "INSERT INTO tentativas_cancelamento (intencao_id, iniciada_em) VALUES (?1, ?2)",
+            params![id, texto::instante(em)],
+        )
+        .map_err(|e| duplicada(e, || format!("cancelamento de {}", d.como_str())))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Anota o resultado da tentativa de cancelamento (uma vez). Não muda o estado da intenção.
+    pub fn concluir_cancelamento(
+        &mut self,
+        d: &DecisionId,
+        resultado: ResultadoEnvio,
+        detalhe: &str,
+        em: DateTime<Utc>,
+    ) -> Res<()> {
+        let n = self.conn.execute(
+            "UPDATE tentativas_cancelamento SET resultado = ?1, detalhe = ?2, concluida_em = ?3
+             WHERE resultado IS NULL
+               AND intencao_id = (SELECT id FROM intencoes WHERE decision_id = ?4)",
+            params![
+                resultado.texto(),
+                detalhe,
+                texto::instante(em),
+                d.como_str()
+            ],
+        )?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(ErroArmazenamento::NaoEncontrada(format!(
+                "cancelamento aberto de {}",
+                d.como_str()
+            )))
+        }
+    }
+
+    /// A tentativa de cancelamento da intenção, se houve (o tipo é o mesmo da de envio).
+    pub fn tentativa_cancelamento(&self, d: &DecisionId) -> Res<Option<TentativaEnvio>> {
+        let r = self
+            .conn
+            .query_row(
+                "SELECT t.iniciada_em, t.resultado, t.detalhe, t.concluida_em
+                 FROM tentativas_cancelamento t JOIN intencoes i ON i.id = t.intencao_id
+                 WHERE i.decision_id = ?1",
+                [d.como_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        r.map(|(ini, res, det, fim)| {
+            Ok(TentativaEnvio {
+                iniciada_em: texto::ler_instante(&ini)?,
+                resultado: res.as_deref().map(ResultadoEnvio::ler).transpose()?,
+                detalhe: det,
+                concluida_em: fim.as_deref().map(texto::ler_instante).transpose()?,
+            })
+        })
+        .transpose()
+    }
+
     /// Total de tentativas de envio gravadas (todas as intenções).
     pub fn total_tentativas_envio(&self) -> Res<i64> {
         Ok(self

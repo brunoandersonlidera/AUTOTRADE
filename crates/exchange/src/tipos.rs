@@ -147,6 +147,13 @@ pub struct PosicaoCorretora {
     pub entrada: Decimal,
 }
 
+/// Configuração do símbolo de futuros como a corretora a devolveu depois da preparação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparoFuturos {
+    pub alavancagem: u32,
+    pub margem_isolada: bool,
+}
+
 /// Saldo de um ativo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Saldo {
@@ -238,6 +245,17 @@ impl RegrasSimbolo {
             });
         }
         Ok(())
+    }
+
+    /// O preço no passo de preço do símbolo (tick), para cima ou para baixo. Passo zero só
+    /// normaliza. Usado no disparo do stop que vai para a corretora (R8.D3).
+    pub fn preco_no_passo(&self, preco: Decimal, para_cima: bool) -> Decimal {
+        if self.passo_preco <= Decimal::ZERO {
+            return preco.normalize();
+        }
+        let n = preco / self.passo_preco;
+        let n = if para_cima { n.ceil() } else { n.floor() };
+        (n * self.passo_preco).normalize()
     }
 
     /// `qtd × preço` alcança o mínimo nocional (zero desliga).
@@ -394,6 +412,22 @@ mod testes {
             regras("0.01", "1", "0.001", "0").conferir_qtd(d("0.009")),
             Err(ErroQuantizacao::AbaixoDoMinimo { .. })
         ));
+    }
+
+    #[test]
+    fn preco_no_passo_arredonda_para_o_lado_pedido() {
+        let r = regras("0", "0", "0", "0");
+        assert_eq!(r.preco_no_passo(d("48123.456"), true), d("48123.46"));
+        assert_eq!(r.preco_no_passo(d("48123.456"), false), d("48123.45"));
+        assert_eq!(r.preco_no_passo(d("48123.45"), true), d("48123.45"));
+        assert_eq!(r.preco_no_passo(d("48123.45"), false), d("48123.45"));
+        let mut sem = r.clone();
+        sem.passo_preco = d("0");
+        assert_eq!(sem.preco_no_passo(d("1.2300"), true), d("1.23"));
+        let mut meio = r;
+        meio.passo_preco = d("0.5");
+        assert_eq!(meio.preco_no_passo(d("10.2"), true), d("10.5"));
+        assert_eq!(meio.preco_no_passo(d("10.2"), false), d("10"));
     }
 
     #[test]

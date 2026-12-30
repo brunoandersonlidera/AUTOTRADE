@@ -580,3 +580,379 @@ fn resposta_de_outro_ambiente_nao_e_gravada() {
     emitir(&mut b, &f, "binance", &pedido(), t(1)).unwrap();
     assert_eq!(f.chamadas(Metodo::CriarOrdem), 1);
 }
+
+// --- R8.D3: decisão de volta, stop na corretora e cancelamento -----------------------------------
+
+#[test]
+fn decisao_volta_do_decision_id() {
+    let mut variacoes = vec![decisao()];
+    let mut x = decisao();
+    x.ambiente = Ambiente::Producao;
+    x.mercado = Mercado::Futuros;
+    x.lado = LadoOrdem::Venda;
+    x.conta = "sub-1.a_b".into();
+    x.candle_em += chrono::Duration::milliseconds(123);
+    variacoes.push(x.clone());
+    for f in [
+        Finalidade::Saida,
+        Finalidade::Stop,
+        Finalidade::StopCorretora,
+    ] {
+        variacoes.push(Decisao {
+            finalidade: f,
+            ..x.clone()
+        });
+    }
+    for v in variacoes {
+        assert_eq!(decisao_de(&decision_id(&v).unwrap()).unwrap(), v);
+    }
+    for ruim in [
+        "v2|demo|principal|spot|BTC/USDT|2026-12-29T10:00:00.000Z|compra|entrada",
+        "v1|demo|principal|spot|BTC/USDT|2026-12-29T10:00:00.000Z|compra",
+        "v1|teste|principal|spot|BTC/USDT|2026-12-29T10:00:00.000Z|compra|entrada",
+        "v1|demo|principal|margem|BTC/USDT|2026-12-29T10:00:00.000Z|compra|entrada",
+        "v1|demo|principal|spot|BTCUSDT|2026-12-29T10:00:00.000Z|compra|entrada",
+        "v1|demo|principal|spot|BTC/USDT|ontem|compra|entrada",
+        "v1|demo|principal|spot|BTC/USDT|2026-12-29T10:00:00Z|compra|entrada",
+        "v1|demo|principal|spot|BTC/USDT|2026-12-29T10:00:00.000Z|doa|entrada",
+        "v1|demo|principal|spot|BTC/USDT|2026-12-29T10:00:00.000Z|compra|outra",
+        "v1|demo|principal|spot|BTC/USDT|2026-12-29T10:00:00.000Z|compra|entrada|x",
+    ] {
+        assert!(
+            matches!(
+                decisao_de(&DecisionId::novo(ruim).unwrap()),
+                Err(ErroMotor::DecisaoInvalida(_))
+            ),
+            "{ruim}"
+        );
+    }
+}
+
+/// Entrada de futuros comprada de 0,01 preenchida, com stop gravado em 48000.
+fn entrada_futuros(b: &mut Banco, f: &ExchangeFalsa) -> Decisao {
+    let mut p = pedido();
+    p.decisao.mercado = Mercado::Futuros;
+    let r = emitir_entrada(
+        b,
+        f,
+        "binance",
+        &p,
+        &Protecao {
+            stop: d("48000"),
+            alvo: None,
+        },
+        |_| Ok::<(), String>(()),
+        t(0),
+    )
+    .unwrap();
+    assert!(matches!(
+        r,
+        ResultadoEmissao::Aceita {
+            estado: EstadoOrdem::Preenchida,
+            ..
+        }
+    ));
+    p.decisao
+}
+
+fn pedido_stop(entrada: &Decisao, qtd: &str, disparo: &str) -> PedidoEmissao {
+    PedidoEmissao {
+        decisao: decisao_stop_corretora(entrada).unwrap(),
+        tipo: TipoOrdem::StopMercado {
+            disparo: d(disparo),
+        },
+        qtd: d(qtd),
+        reduzir_apenas: true,
+        versao_politica: "risco-v1".into(),
+        reserva: None,
+    }
+}
+
+#[test]
+fn stop_na_corretora_e_gravado_com_a_entrada_e_enviado_uma_vez() {
+    let mut b = Banco::em_memoria().unwrap();
+    let f = falsa();
+    let e = entrada_futuros(&mut b, &f);
+    let did_e = decision_id(&e).unwrap();
+    // Recusa do armazenamento (disparo diferente): nada gravado nem enviado.
+    let r = emitir_stop_corretora(
+        &mut b,
+        &f,
+        "binance",
+        &did_e,
+        &pedido_stop(&e, "0.01", "1"),
+        t(1),
+    )
+    .unwrap();
+    assert!(matches!(r, ResultadoEmissao::Recusada { .. }), "{r:?}");
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), 1);
+    let p = pedido_stop(&e, "0.01", "48000");
+    let r = emitir_stop_corretora(&mut b, &f, "binance", &did_e, &p, t(1)).unwrap();
+    assert!(
+        matches!(
+            r,
+            ResultadoEmissao::Aceita {
+                estado: EstadoOrdem::Aberta,
+                fills_novos: 0,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
+    let g = b.stop_da_entrada(&did_e).unwrap().unwrap();
+    assert_eq!(g.intencao.decision_id(), &decision_id(&p.decisao).unwrap());
+    let o = f.ordens().last().unwrap().clone();
+    assert_eq!(o.client_order_id, *g.intencao.client_order_id());
+    assert_eq!(
+        o.tipo,
+        TipoOrdem::StopMercado {
+            disparo: d("48000")
+        }
+    );
+    // De novo: nenhuma chamada.
+    let r = emitir_stop_corretora(&mut b, &f, "binance", &did_e, &p, t(2)).unwrap();
+    assert!(matches!(
+        r,
+        ResultadoEmissao::JaExistia {
+            estado: EstadoOrdem::Aberta,
+            ..
+        }
+    ));
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), 2);
+    // Outra finalidade não passa por aqui.
+    let mut errada = p.clone();
+    errada.decisao.finalidade = Finalidade::Stop;
+    assert!(emitir_stop_corretora(&mut b, &f, "binance", &did_e, &errada, t(2)).is_err());
+}
+
+#[test]
+fn stop_gravado_e_nao_enviado_e_retomado_uma_vez() {
+    let mut b = Banco::em_memoria().unwrap();
+    let f = falsa();
+    let e = entrada_futuros(&mut b, &f);
+    let did_e = decision_id(&e).unwrap();
+    let p = pedido_stop(&e, "0.01", "48000");
+    // A queda entre gravar e enviar: grava direto, como o emissor faria.
+    let did_s = decision_id(&p.decisao).unwrap();
+    let i = Intencao::nova(NovaIntencao {
+        decision_id: did_s.clone(),
+        client_order_id: client_order_id(&did_s).unwrap(),
+        ambiente: p.decisao.ambiente,
+        conta: p.decisao.conta.clone(),
+        mercado: p.decisao.mercado,
+        simbolo: p.decisao.simbolo.clone(),
+        lado: p.decisao.lado,
+        tipo: p.tipo,
+        qtd: p.qtd,
+        reduzir_apenas: true,
+        versao_politica: p.versao_politica.clone(),
+        criada_em: t(1),
+    })
+    .unwrap();
+    b.inserir_stop_da_entrada("binance", &did_e, &i).unwrap();
+    let r = emitir_stop_corretora(&mut b, &f, "binance", &did_e, &p, t(2)).unwrap();
+    assert!(matches!(r, ResultadoEmissao::Aceita { .. }), "{r:?}");
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), 2);
+    emitir_stop_corretora(&mut b, &f, "binance", &did_e, &p, t(3)).unwrap();
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), 2);
+}
+
+/// Stop aberto na corretora para a entrada de futuros; devolve o id dele.
+fn stop_aberto(b: &mut Banco, f: &ExchangeFalsa) -> DecisionId {
+    let e = entrada_futuros(b, f);
+    let p = pedido_stop(&e, "0.01", "48000");
+    emitir_stop_corretora(b, f, "binance", &decision_id(&e).unwrap(), &p, t(1)).unwrap();
+    decision_id(&p.decisao).unwrap()
+}
+
+#[test]
+fn cancelamento_e_pelo_id_do_stop_uma_vez_e_nao_toca_ordem_manual() {
+    let mut b = Banco::em_memoria().unwrap();
+    let f = falsa();
+    let s = stop_aberto(&mut b, &f);
+    let manual = f.ordem_manual_aberta(&btc(), LadoOrdem::Venda, "LIMIT", d("1"), Some(d("60000")));
+    let r = cancelar(&mut b, &f, "binance", &s, t(5)).unwrap();
+    assert_eq!(
+        r,
+        ResultadoCancelamento::Cancelada {
+            estado: EstadoOrdem::Cancelada
+        }
+    );
+    assert_eq!(
+        b.intencao(&s).unwrap().unwrap().intencao.estado(),
+        EstadoOrdem::Cancelada
+    );
+    let tc = b.tentativa_cancelamento(&s).unwrap().unwrap();
+    assert_eq!(tc.resultado, Some(ResultadoEnvio::Aceita));
+    // A ordem manual continua lá; o cancelamento foi um só, pelo id do stop.
+    let abertas = f.ordens_abertas_da_conta(&btc()).unwrap();
+    assert_eq!(abertas, vec![manual]);
+    assert_eq!(f.chamadas(Metodo::CancelarOrdem), 1);
+    // De novo (outro ciclo, outro processo): nenhuma chamada.
+    assert_eq!(
+        cancelar(&mut b, &f, "binance", &s, t(6)).unwrap(),
+        ResultadoCancelamento::JaTentado
+    );
+    assert_eq!(f.chamadas(Metodo::CancelarOrdem), 1);
+    // Outra venue: erro, sem chamada.
+    assert!(cancelar(&mut b, &f, "outra", &s, t(6)).is_err());
+    assert_eq!(f.chamadas(Metodo::CancelarOrdem), 1);
+}
+
+#[test]
+fn cancelamento_incerto_recusado_ou_limitado_nao_se_repete() {
+    use autotrade_exchange::Cancelamento;
+    for (modo, esperado) in [
+        (Cancelamento::Timeout, "incerta"),
+        (Cancelamento::CancelarETimeout, "incerta"),
+    ] {
+        let mut b = Banco::em_memoria().unwrap();
+        let f = falsa();
+        let s = stop_aberto(&mut b, &f);
+        f.programar_cancelamento(modo);
+        let r = cancelar(&mut b, &f, "binance", &s, t(5)).unwrap();
+        assert!(
+            matches!(r, ResultadoCancelamento::Incerta { .. }),
+            "{esperado}: {r:?}"
+        );
+        assert_eq!(
+            b.intencao(&s).unwrap().unwrap().intencao.estado(),
+            EstadoOrdem::Aberta,
+            "o acompanhamento decide"
+        );
+        assert_eq!(
+            b.tentativa_cancelamento(&s).unwrap().unwrap().resultado,
+            Some(ResultadoEnvio::Desconhecido)
+        );
+        assert_eq!(
+            cancelar(&mut b, &f, "binance", &s, t(6)).unwrap(),
+            ResultadoCancelamento::JaTentado
+        );
+        assert_eq!(f.chamadas(Metodo::CancelarOrdem), 1);
+    }
+    // Recusa da corretora (a ordem já não está viva lá).
+    let mut b = Banco::em_memoria().unwrap();
+    let f = falsa();
+    let s = stop_aberto(&mut b, &f);
+    let cid = b
+        .intencao(&s)
+        .unwrap()
+        .unwrap()
+        .intencao
+        .client_order_id()
+        .clone();
+    f.forcar_estado(&btc(), &cid, autotrade_exchange::EstadoRemoto::Expirada)
+        .unwrap();
+    let r = cancelar(&mut b, &f, "binance", &s, t(5)).unwrap();
+    assert!(
+        matches!(r, ResultadoCancelamento::Rejeitada { codigo: -2011, .. }),
+        "{r:?}"
+    );
+    assert_eq!(
+        b.tentativa_cancelamento(&s).unwrap().unwrap().resultado,
+        Some(ResultadoEnvio::Rejeitada)
+    );
+    // Intenção que não está viva: erro, sem chamada.
+    let e = decision_id(&{
+        let mut p = pedido();
+        p.decisao.mercado = Mercado::Futuros;
+        p.decisao
+    })
+    .unwrap();
+    assert!(cancelar(&mut b, &f, "binance", &e, t(6)).is_err());
+    assert_eq!(f.chamadas(Metodo::CancelarOrdem), 1);
+}
+
+/// Corretora cuja resposta ao cancelamento é de outra ordem.
+type Troca = fn(&mut autotrade_exchange::OrdemRemota);
+struct CancelaOutra<'a>(&'a ExchangeFalsa, Troca);
+
+impl Exchange for CancelaOutra<'_> {
+    fn criar_ordem(
+        &self,
+        p: &autotrade_exchange::PedidoOrdem,
+    ) -> Result<autotrade_exchange::RespostaOrdem, ErroEnvio> {
+        self.0.criar_ordem(p)
+    }
+    fn consultar_ordem_por_client_id(
+        &self,
+        s: &Simbolo,
+        id: &ClientOrderId,
+    ) -> Result<Option<autotrade_exchange::OrdemRemota>, autotrade_exchange::ErroConsulta> {
+        self.0.consultar_ordem_por_client_id(s, id)
+    }
+    fn ordens_abertas(
+        &self,
+        s: &Simbolo,
+    ) -> Result<Vec<autotrade_exchange::OrdemRemota>, autotrade_exchange::ErroConsulta> {
+        self.0.ordens_abertas(s)
+    }
+    fn negocios(
+        &self,
+        s: &Simbolo,
+        c: &autotrade_exchange::Cursor,
+    ) -> Result<Vec<autotrade_dominio::Fill>, autotrade_exchange::ErroConsulta> {
+        self.0.negocios(s, c)
+    }
+    fn saldos(&self) -> Result<Vec<autotrade_exchange::Saldo>, autotrade_exchange::ErroConsulta> {
+        self.0.saldos()
+    }
+    fn cancelar_ordem(
+        &self,
+        s: &Simbolo,
+        id: &ClientOrderId,
+    ) -> Result<autotrade_exchange::RespostaCancelamento, ErroEnvio> {
+        let mut r = self.0.cancelar_ordem(s, id)?;
+        (self.1)(&mut r.ordem);
+        Ok(r)
+    }
+    fn candles(
+        &self,
+        s: &Simbolo,
+        tf: autotrade_dominio::config::Timeframe,
+        n: usize,
+    ) -> Result<Vec<autotrade_dominio::Candle>, autotrade_exchange::ErroConsulta> {
+        self.0.candles(s, tf, n)
+    }
+    fn regras_simbolo(
+        &self,
+        s: &Simbolo,
+    ) -> Result<autotrade_exchange::RegrasSimbolo, autotrade_exchange::ErroConsulta> {
+        self.0.regras_simbolo(s)
+    }
+    fn preco(&self, s: &Simbolo) -> Result<Decimal, autotrade_exchange::ErroConsulta> {
+        self.0.preco(s)
+    }
+}
+
+#[test]
+fn cancelamento_com_resposta_de_outra_ordem_e_incerto() {
+    let casos: [(&str, Troca); 2] = [
+        ("client id", |o| {
+            o.client_order_id = ClientOrderId::novo("lat1-outra").unwrap()
+        }),
+        ("símbolo", |o| {
+            o.simbolo = Simbolo::novo("ETH", "USDT").unwrap()
+        }),
+    ];
+    for (nome, mudar) in casos {
+        let mut b = Banco::em_memoria().unwrap();
+        let f = falsa();
+        let s = stop_aberto(&mut b, &f);
+        let r = cancelar(&mut b, &CancelaOutra(&f, mudar), "binance", &s, t(5)).unwrap();
+        assert!(
+            matches!(r, ResultadoCancelamento::Incerta { .. }),
+            "{nome}: {r:?}"
+        );
+        assert_eq!(
+            b.intencao(&s).unwrap().unwrap().intencao.estado(),
+            EstadoOrdem::Aberta,
+            "{nome}: o acompanhamento decide"
+        );
+        assert_eq!(
+            b.tentativa_cancelamento(&s).unwrap().unwrap().resultado,
+            Some(ResultadoEnvio::Desconhecido),
+            "{nome}"
+        );
+    }
+}

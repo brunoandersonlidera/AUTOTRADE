@@ -23,18 +23,38 @@
 //! no meio, o mesmo candle é tratado de novo e as decisões têm os mesmos ids (nada é enviado
 //! duas vezes; uma `PREPARADA` é retomada).
 //!
-//! Só spot (posição comprada); futuros chegam na R8. Nenhum caminho reenvia uma ordem: uma
-//! saída recusada só volta como decisão nova no candle seguinte, se o stop ainda valer.
+//! Nenhum caminho reenvia uma ordem: uma saída recusada só volta como decisão nova no candle
+//! seguinte, se o stop ainda valer.
+//!
+//! **Futuros (R8.D3)**, no mesmo laço, com o perfil de futuros e estas diferenças:
+//! - **preparação** do símbolo antes da primeira entrada: margem isolada e a alavancagem do
+//!   perfil. O que a corretora devolveu é gravado; se não bate, o símbolo não recebe entradas
+//!   (as saídas seguem) e há alerta. O robô nunca pede mais alavancagem que a do perfil;
+//! - entradas **compradas e vendidas** (o cruzamento contrário fecha e, se o filtro permitir,
+//!   abre o outro lado, como a referência Python); tamanho com a alavancagem; a reserva é a
+//!   margem (`valor ÷ alavancagem`); stop e alvo no passo de preço, arredondados para o lado da
+//!   entrada;
+//! - **stop na corretora** (STOP_MARKET `reduceOnly`) depois que a entrada chega ao desfecho,
+//!   pela posição; recusado ou incerto, alerta e nenhum reenvio;
+//! - **vigia local** do stop pelo preço de marcação enquanto o stop da corretora não estiver
+//!   aceito; o alvo é sempre local, pela marcação;
+//! - **saída** a mercado `reduceOnly`; preenchida, o stop da corretora é cancelado **só pelo id
+//!   dele**, uma tentativa. Enquanto um stop do robô estiver vivo no símbolo, nenhuma entrada
+//!   nova (um stop velho poderia fechar parte da posição nova). Um stop executado na corretora
+//!   fecha a posição pelos fills, sem venda nova;
+//! - **funding** lido a cada ciclo nos símbolos com posição; o divergente vira alerta;
+//! - capital = saldo da moeda de margem (livre + bloqueado) + PnL não realizado das posições.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use autotrade_armazenamento::{
     Banco, DivergenciaFill, ExposicaoReservada, NovaReserva, PosicaoAberta, Protecao,
+    ResultadoFunding,
 };
 use autotrade_dominio::config::{ConfigRisco, Timeframe};
 use autotrade_dominio::{
-    Ambiente, DateTime, Decimal, DecisionId, EstadoOrdem, Lado, LadoOrdem, Mercado, Simbolo, Sinal,
-    TipoOrdem, Utc,
+    Ambiente, DateTime, Decimal, DecisionId, EstadoOrdem, Funding, Lado, LadoOrdem, Mercado,
+    Simbolo, Sinal, TipoOrdem, Utc,
 };
 use autotrade_estrategia::EmaCross;
 use autotrade_exchange::Exchange;
@@ -45,7 +65,8 @@ use autotrade_risco::{
 
 use crate::ErroMotor;
 use crate::emissor::{
-    Decisao, Finalidade, PedidoEmissao, ResultadoEmissao, emitir, emitir_entrada,
+    Decisao, Finalidade, PedidoEmissao, ResultadoCancelamento, ResultadoEmissao, cancelar,
+    decisao_de, decisao_stop_corretora, emitir, emitir_entrada, emitir_stop_corretora,
 };
 use crate::reconciliador::{
     ParametrosReconciliacao, RelatorioLeitura, RelatorioReconciliacao, acompanhar, ler_negocios,
@@ -63,6 +84,11 @@ pub struct ConfigRobo {
     pub moeda_cotacao: String,
     pub timeframe: Timeframe,
     pub estrategia: EmaCross,
+    /// Spot ou futuros (R8.D3).
+    pub mercado: Mercado,
+    /// 1 no spot; a do perfil em futuros. O robô nunca pede mais que isto.
+    pub alavancagem: u32,
+    /// O risco do perfil do mercado (`[futuros.risco]` em futuros).
     pub risco: ConfigRisco,
     pub politica: PoliticaRisco,
     pub reconciliacao: ParametrosReconciliacao,
@@ -75,11 +101,23 @@ impl ConfigRobo {
     pub fn chave_ultimo_candle(&self, s: &Simbolo) -> String {
         format!(
             "ultimo_candle|{}|{:?}|{}|{}|{}",
-            self.venue,
-            self.ambiente,
-            self.conta,
-            Mercado::Spot,
-            s
+            self.venue, self.ambiente, self.conta, self.mercado, s
+        )
+    }
+
+    /// Chave do cursor com a preparação gravada do símbolo de futuros.
+    fn chave_preparo(&self, s: &Simbolo) -> String {
+        format!(
+            "preparo_futuros|{}|{:?}|{}|{}",
+            self.venue, self.ambiente, self.conta, s
+        )
+    }
+
+    /// Chave do cursor com o instante do último funding lido do símbolo.
+    fn chave_funding(&self, s: &Simbolo) -> String {
+        format!(
+            "funding|{}|{:?}|{}|{}",
+            self.venue, self.ambiente, self.conta, s
         )
     }
 
@@ -92,6 +130,16 @@ impl ConfigRobo {
             return Err(ErroMotor::DecisaoInvalida(format!(
                 "par {p} fora da moeda de cotação {}",
                 self.moeda_cotacao
+            )));
+        }
+        let alavancagem_ok = match self.mercado {
+            Mercado::Spot => self.alavancagem == 1,
+            Mercado::Futuros => (1..=125).contains(&self.alavancagem),
+        };
+        if !alavancagem_ok {
+            return Err(ErroMotor::DecisaoInvalida(format!(
+                "alavancagem {} inválida para {}",
+                self.alavancagem, self.mercado
             )));
         }
         if self.prazo_preparada <= chrono::Duration::zero() {
@@ -130,6 +178,18 @@ pub enum Evento {
     },
     /// Nada enviado; `motivo` diz por quê (dado que faltou, poeira, saída pendente…).
     Ignorado { simbolo: Simbolo, motivo: String },
+    /// Stop na corretora de uma posição de futuros (R8.D3).
+    StopCorretora {
+        simbolo: Simbolo,
+        qtd: Decimal,
+        disparo: Decimal,
+        resultado: ResultadoEmissao,
+    },
+    /// Cancelamento do stop na corretora depois da saída (R8.D3).
+    CancelamentoStop {
+        simbolo: Simbolo,
+        resultado: ResultadoCancelamento,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -150,6 +210,15 @@ pub struct RelatorioCiclo {
     /// Capital estimado no ciclo; `None` sem saldos (entradas não acontecem).
     pub capital: Option<Decimal>,
     pub eventos: Vec<Evento>,
+    /// Futuros (R8.D3): avisos para o operador — preparação que não bateu, posição sem stop
+    /// aceito na corretora, cancelamento do stop que não se confirmou. Só avisos; nada é
+    /// reenviado.
+    pub alertas: Vec<(Simbolo, String)>,
+    /// Pagamentos de funding novos gravados no ciclo.
+    pub fundings_novos: usize,
+    /// Funding recebido com valores diferentes do gravado, `(recebido, gravado)`: vale o
+    /// gravado.
+    pub fundings_divergentes: Vec<(Funding, Funding)>,
 }
 
 /// Estados em que uma saída ainda pode executar: enquanto houver uma, outra não é decidida
@@ -162,6 +231,11 @@ const SAIDA_VIVA: [EstadoOrdem; 6] = [
     EstadoOrdem::Incerta,
     EstadoOrdem::EmConciliacao,
 ];
+
+/// Estado do stop na corretora que já protege a posição.
+fn stop_aceito(e: EstadoOrdem) -> bool {
+    matches!(e, EstadoOrdem::Aberta | EstadoOrdem::Parcial)
+}
 
 pub struct Robo<'a> {
     cfg: ConfigRobo,
@@ -204,7 +278,7 @@ impl<'a> Robo<'a> {
         Decisao {
             ambiente: self.cfg.ambiente,
             conta: self.cfg.conta.clone(),
-            mercado: Mercado::Spot,
+            mercado: self.cfg.mercado,
             simbolo: simbolo.clone(),
             candle_em,
             lado,
@@ -243,12 +317,17 @@ impl<'a> Robo<'a> {
             &self.cfg.venue,
             self.cfg.ambiente,
             &self.cfg.conta,
-            Mercado::Spot,
+            self.cfg.mercado,
             &com_posicao,
             agora,
         )?;
 
+        let futuros = self.cfg.mercado == Mercado::Futuros;
         let mut posicoes = self.posicoes()?;
+        if futuros {
+            self.ler_fundings(&mut rel, &posicoes)?;
+        }
+        // Em futuros a lista vem vazia: a liberação de venda manual é do spot (R7b.D2).
         for s in posicoes.keys() {
             let livre: Decimal = self
                 .banco
@@ -268,9 +347,15 @@ impl<'a> Robo<'a> {
         }
         let mut simbolos: BTreeSet<Simbolo> = self.cfg.pares.iter().cloned().collect();
         simbolos.extend(posicoes.keys().cloned());
+        // Futuros: tudo pela marcação (stops, alvos, tamanho e PnL não realizado).
         let mut precos = BTreeMap::new();
         for s in &simbolos {
-            match self.exchange.preco(s) {
+            let preco = if futuros {
+                self.exchange.preco_marcacao(s)
+            } else {
+                self.exchange.preco(s)
+            };
+            match preco {
                 Ok(p) => {
                     precos.insert(s.clone(), p);
                 }
@@ -290,9 +375,15 @@ impl<'a> Robo<'a> {
                 Self::ignorar(&mut rel, &p.simbolo, "posição sem stop gravado");
                 continue;
             };
-            let motivo = if preco <= pr.stop {
+            // Futuros: com o stop aceito na corretora, quem executa o stop é ela.
+            let vigia_stop = !futuros || !self.stop_da_posicao_aceito(p)?;
+            let (no_stop, no_alvo) = match p.lado {
+                Lado::Comprado => (preco <= pr.stop, pr.alvo.is_some_and(|a| preco >= a)),
+                Lado::Vendido => (preco >= pr.stop, pr.alvo.is_some_and(|a| preco <= a)),
+            };
+            let motivo = if vigia_stop && no_stop {
                 MotivoSaida::Stop
-            } else if pr.alvo.is_some_and(|a| preco >= a) {
+            } else if no_alvo {
                 MotivoSaida::Alvo
             } else {
                 continue;
@@ -361,43 +452,301 @@ impl<'a> Robo<'a> {
                 continue;
             };
             let preco = precos.get(&s).copied().unwrap_or(ultimo.fechamento());
-            match linha.saida.sinal {
-                Sinal::Nada => {}
-                Sinal::Venda => {
-                    if let Some(p) = posicoes.get(&s).cloned()
-                        && saida_tentada.insert(s.clone())
-                        && self.sair(
-                            &mut rel,
-                            &p,
-                            candle_em,
-                            Finalidade::Saida,
-                            MotivoSaida::Cruzamento,
-                            preco,
-                            agora,
-                        )?
-                    {
-                        posicoes.remove(&s);
-                    }
-                }
-                Sinal::Compra => {
-                    if !posicoes.contains_key(&s) && linha.saida.permite_long {
-                        self.entrar(
-                            &mut rel,
-                            &s,
-                            candle_em,
-                            preco,
-                            capital,
-                            dia.as_ref(),
-                            posicoes.len(),
-                            agora,
-                        )?;
-                    }
-                }
+            // O cruzamento contrário fecha a posição; sem posição, abre o lado do sinal se o
+            // filtro deixar (vendida só em futuros), como a referência Python.
+            let (contraria, abrir) = match linha.saida.sinal {
+                Sinal::Nada => (None, None),
+                Sinal::Venda => (
+                    Some(Lado::Comprado),
+                    (futuros && linha.saida.permite_short).then_some(Lado::Vendido),
+                ),
+                Sinal::Compra => (
+                    Some(Lado::Vendido),
+                    linha.saida.permite_long.then_some(Lado::Comprado),
+                ),
+            };
+            if let Some(contraria) = contraria
+                && let Some(p) = posicoes.get(&s).cloned()
+                && p.lado == contraria
+                && saida_tentada.insert(s.clone())
+                && self.sair(
+                    &mut rel,
+                    &p,
+                    candle_em,
+                    Finalidade::Saida,
+                    MotivoSaida::Cruzamento,
+                    preco,
+                    agora,
+                )?
+            {
+                posicoes.remove(&s);
+            }
+            if let Some(lado) = abrir
+                && !posicoes.contains_key(&s)
+            {
+                self.entrar(
+                    &mut rel,
+                    &s,
+                    lado,
+                    candle_em,
+                    preco,
+                    capital,
+                    dia.as_ref(),
+                    posicoes.len(),
+                    agora,
+                )?;
             }
             self.banco.gravar_cursor(&chave, &visto, agora)?;
         }
+        if futuros {
+            self.garantir_stops(&mut rel, agora)?;
+        }
         rel.divergencias = self.banco.divergencias_fill_desde(divergencias_antes)?;
         Ok(rel)
+    }
+
+    // --- futuros (R8.D3) ------------------------------------------------------------------
+
+    /// Lê o funding dos símbolos com posição, do último lido (ou da abertura da posição) em
+    /// diante, e grava. O mesmo pagamento de novo não muda nada; com outro valor, alerta.
+    fn ler_fundings(
+        &mut self,
+        rel: &mut RelatorioCiclo,
+        posicoes: &BTreeMap<Simbolo, PosicaoAberta>,
+    ) -> Result<(), ErroMotor> {
+        for (s, p) in posicoes {
+            let chave = self.cfg.chave_funding(s);
+            let desde = match self.banco.cursor(&chave)? {
+                Some(t) => DateTime::parse_from_rfc3339(&t)
+                    .map(|t| t.with_timezone(&Utc))
+                    .map_err(|_| ErroMotor::DecisaoInvalida(format!("cursor {chave}: {t:?}")))?,
+                None => p.aberta_em,
+            };
+            let lidos = match self.exchange.fundings(s, desde) {
+                Ok(l) => l,
+                Err(e) => {
+                    Self::ignorar(rel, s, format!("funding não lido: {e}"));
+                    continue;
+                }
+            };
+            let mut ultimo = None;
+            for f in lidos {
+                match self.banco.registrar_funding(&f)? {
+                    ResultadoFunding::Novo => rel.fundings_novos += 1,
+                    ResultadoFunding::Repetido => {}
+                    ResultadoFunding::Divergente { gravado } => {
+                        rel.fundings_divergentes.push((f.clone(), gravado));
+                    }
+                }
+                ultimo = ultimo.max(Some(f.em));
+            }
+            if let Some(t) = ultimo {
+                // O instante lido de novo no próximo ciclo só dá `Repetido`.
+                self.banco
+                    .gravar_cursor(&chave, &crate::emissor::instante_texto(t), t)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Margem isolada e a alavancagem do perfil no símbolo, conferidas com o que a corretora
+    /// devolveu e gravadas. Com o gravado igual ao perfil, não pergunta de novo; diferente, o
+    /// símbolo não recebe entradas e a preparação é pedida de novo só na próxima entrada.
+    fn preparar(
+        &mut self,
+        rel: &mut RelatorioCiclo,
+        s: &Simbolo,
+        agora: DateTime<Utc>,
+    ) -> Result<bool, ErroMotor> {
+        let chave = self.cfg.chave_preparo(s);
+        let esperado = format!("isolada|{}", self.cfg.alavancagem);
+        if self.banco.cursor(&chave)?.as_deref() == Some(esperado.as_str()) {
+            return Ok(true);
+        }
+        let p = match self.exchange.preparar_futuros(s, self.cfg.alavancagem) {
+            Ok(p) => p,
+            Err(e) => {
+                rel.alertas
+                    .push((s.clone(), format!("preparação de futuros falhou: {e}")));
+                return Ok(false);
+            }
+        };
+        let margem = if p.margem_isolada {
+            "isolada"
+        } else {
+            "cruzada"
+        };
+        let devolvido = format!("{margem}|{}", p.alavancagem);
+        self.banco.gravar_cursor(&chave, &devolvido, agora)?;
+        if devolvido != esperado {
+            rel.alertas.push((
+                s.clone(),
+                format!(
+                    "a corretora ficou com margem {margem} e alavancagem {}x; o perfil pede \
+                     isolada e {}x: o símbolo não recebe entradas",
+                    p.alavancagem, self.cfg.alavancagem
+                ),
+            ));
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// O stop na corretora da entrada da posição está aceito (`ABERTA` ou `PARCIAL`)?
+    fn stop_da_posicao_aceito(&self, p: &PosicaoAberta) -> Result<bool, ErroMotor> {
+        Ok(self
+            .banco
+            .stop_da_entrada(&p.decision_id_entrada)?
+            .is_some_and(|g| stop_aceito(g.intencao.estado())))
+    }
+
+    /// Algum stop na corretora do robô ainda pode executar no símbolo?
+    fn stop_vivo(&self, s: &Simbolo) -> Result<bool, ErroMotor> {
+        Ok(self
+            .banco
+            .intencoes_nos_estados(&SAIDA_VIVA)?
+            .iter()
+            .any(|g| {
+                let i = &g.intencao;
+                g.venue == self.cfg.venue
+                    && i.ambiente() == self.cfg.ambiente
+                    && i.conta() == self.cfg.conta
+                    && i.mercado() == self.cfg.mercado
+                    && i.simbolo() == s
+                    && matches!(i.tipo(), TipoOrdem::StopMercado { .. })
+            }))
+    }
+
+    /// Cada posição de futuros cuja entrada chegou ao desfecho tem stop na corretora: cria o
+    /// que falta (uma vez por entrada) e alerta, a cada ciclo, a posição cujo stop não está
+    /// aceito.
+    fn garantir_stops(
+        &mut self,
+        rel: &mut RelatorioCiclo,
+        agora: DateTime<Utc>,
+    ) -> Result<(), ErroMotor> {
+        for p in self.posicoes()?.into_values() {
+            let s = p.simbolo.clone();
+            let Some(entrada) = self.banco.intencao(&p.decision_id_entrada)? else {
+                continue;
+            };
+            // Com a entrada ainda viva, o stop pela parte executada deixaria o resto sem stop
+            // (o segundo stop é recusado): a vigia local cobre até o desfecho.
+            if !matches!(
+                entrada.intencao.estado(),
+                EstadoOrdem::Preenchida | EstadoOrdem::Cancelada | EstadoOrdem::Expirada
+            ) {
+                continue;
+            }
+            if let Some(g) = self.banco.stop_da_entrada(&p.decision_id_entrada)? {
+                let e = g.intencao.estado();
+                if !stop_aceito(e) {
+                    rel.alertas.push((
+                        s,
+                        format!(
+                            "posição {:?} de {} sem stop aceito na corretora (stop {e}); a \
+                             vigia local continua e nada é reenviado",
+                            p.lado, p.qtd
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let Some(pr) = p.protecao else {
+                rel.alertas.push((s, "posição sem stop gravado".to_owned()));
+                continue;
+            };
+            let regras = match self.exchange.regras_simbolo(&s) {
+                Ok(r) => r,
+                Err(e) => {
+                    rel.alertas
+                        .push((s, format!("posição sem stop na corretora: sem regras: {e}")));
+                    continue;
+                }
+            };
+            let qtd = match regras.quantizar_qtd(p.qtd) {
+                Ok(q) => q,
+                Err(e) => {
+                    rel.alertas
+                        .push((s, format!("posição sem stop na corretora: {e}")));
+                    continue;
+                }
+            };
+            let decisao = decisao_stop_corretora(&decisao_de(&p.decision_id_entrada)?)?;
+            let pedido = PedidoEmissao {
+                decisao,
+                tipo: TipoOrdem::StopMercado { disparo: pr.stop },
+                qtd,
+                reduzir_apenas: true,
+                versao_politica: self.cfg.politica.versao().to_string(),
+                reserva: None,
+            };
+            let resultado = emitir_stop_corretora(
+                self.banco,
+                self.exchange,
+                &self.cfg.venue,
+                &p.decision_id_entrada,
+                &pedido,
+                agora,
+            )?;
+            let aceito = matches!(
+                &resultado,
+                ResultadoEmissao::Aceita { estado, .. }
+                    if stop_aceito(*estado) || *estado == EstadoOrdem::Preenchida
+            );
+            if !aceito {
+                rel.alertas.push((
+                    s.clone(),
+                    format!(
+                        "stop na corretora não aceito ({resultado:?}); a vigia local continua e \
+                         nada é reenviado"
+                    ),
+                ));
+            }
+            rel.eventos.push(Evento::StopCorretora {
+                simbolo: s,
+                qtd,
+                disparo: pr.stop,
+                resultado,
+            });
+        }
+        Ok(())
+    }
+
+    /// Depois da saída preenchida: cancela o stop na corretora da posição, só pelo id dele.
+    fn cancelar_stop(
+        &mut self,
+        rel: &mut RelatorioCiclo,
+        p: &PosicaoAberta,
+        agora: DateTime<Utc>,
+    ) -> Result<(), ErroMotor> {
+        let Some(g) = self.banco.stop_da_entrada(&p.decision_id_entrada)? else {
+            return Ok(());
+        };
+        if !stop_aceito(g.intencao.estado()) {
+            return Ok(());
+        }
+        let resultado = cancelar(
+            self.banco,
+            self.exchange,
+            &self.cfg.venue,
+            g.intencao.decision_id(),
+            agora,
+        )?;
+        if !matches!(resultado, ResultadoCancelamento::Cancelada { .. }) {
+            rel.alertas.push((
+                p.simbolo.clone(),
+                format!(
+                    "stop na corretora não cancelado ({resultado:?}): o símbolo não recebe \
+                     entradas enquanto ele estiver vivo (nada é reenviado)"
+                ),
+            ));
+        }
+        rel.eventos.push(Evento::CancelamentoStop {
+            simbolo: p.simbolo.clone(),
+            resultado,
+        });
+        Ok(())
     }
 
     /// R17: `PREPARADA` mais velha que o prazo vai para `CANCELADA` com motivo.
@@ -437,7 +786,7 @@ impl<'a> Robo<'a> {
                 &self.cfg.venue,
                 self.cfg.ambiente,
                 &self.cfg.conta,
-                Mercado::Spot,
+                self.cfg.mercado,
             )?
             .into_iter()
             .map(|p| (p.simbolo.clone(), p))
@@ -445,16 +794,23 @@ impl<'a> Robo<'a> {
     }
 
     /// Spot: cotação livre + posições do robô ao último preço (ou ao de entrada, sem preço).
+    /// Futuros: saldo da moeda de margem (livre + bloqueado) + PnL não realizado das posições do
+    /// robô à marcação (sem marcação, zero).
     fn capital(
         &self,
         posicoes: &BTreeMap<Simbolo, PosicaoAberta>,
         precos: &BTreeMap<Simbolo, Decimal>,
     ) -> Option<Decimal> {
         let saldos = self.exchange.saldos().ok()?;
-        let livre = saldos
-            .iter()
-            .find(|s| s.ativo == self.cfg.moeda_cotacao)
-            .map_or(Decimal::ZERO, |s| s.livre);
+        let saldo = saldos.iter().find(|s| s.ativo == self.cfg.moeda_cotacao);
+        if self.cfg.mercado == Mercado::Futuros {
+            let carteira = saldo.map_or(Decimal::ZERO, |s| s.livre + s.bloqueado);
+            return Some(posicoes.values().fold(carteira, |a, p| {
+                let preco = precos.get(&p.simbolo).copied().unwrap_or(p.entrada);
+                a + Decimal::from(p.lado.sinal()) * p.qtd * (preco - p.entrada)
+            }));
+        }
+        let livre = saldo.map_or(Decimal::ZERO, |s| s.livre);
         Some(
             posicoes
                 .values()
@@ -463,8 +819,9 @@ impl<'a> Robo<'a> {
         )
     }
 
-    /// Há saída do símbolo que ainda pode executar?
-    fn saida_viva(&self, s: &Simbolo) -> Result<bool, ErroMotor> {
+    /// Há saída do símbolo (do lado `lado`) que ainda pode executar? O stop na corretora não
+    /// conta: ele fica vivo enquanto a posição existe.
+    fn saida_viva(&self, s: &Simbolo, lado: LadoOrdem) -> Result<bool, ErroMotor> {
         Ok(self
             .banco
             .intencoes_nos_estados(&SAIDA_VIVA)?
@@ -474,14 +831,16 @@ impl<'a> Robo<'a> {
                 g.venue == self.cfg.venue
                     && i.ambiente() == self.cfg.ambiente
                     && i.conta() == self.cfg.conta
-                    && i.mercado() == Mercado::Spot
+                    && i.mercado() == self.cfg.mercado
                     && i.simbolo() == s
-                    && i.lado() == LadoOrdem::Venda
+                    && i.lado() == lado
+                    && !matches!(i.tipo(), TipoOrdem::StopMercado { .. })
             }))
     }
 
-    /// Vende a posição (quantizada para baixo). Devolve `true` só se a venda foi preenchida:
-    /// recusada, incerta ou parcial, a posição continua contando.
+    /// Fecha a posição (quantizada para baixo; `reduceOnly` em futuros). Devolve `true` só se a
+    /// ordem foi preenchida: recusada, incerta ou parcial, a posição continua contando. Em
+    /// futuros, preenchida, cancela o stop na corretora pelo id dele.
     #[allow(clippy::too_many_arguments)]
     fn sair(
         &mut self,
@@ -493,7 +852,8 @@ impl<'a> Robo<'a> {
         preco: Decimal,
         agora: DateTime<Utc>,
     ) -> Result<bool, ErroMotor> {
-        if self.saida_viva(&p.simbolo)? {
+        let lado = p.lado.ordem_fechamento();
+        if self.saida_viva(&p.simbolo, lado)? {
             Self::ignorar(rel, &p.simbolo, "saída anterior ainda sem desfecho");
             return Ok(false);
         }
@@ -511,11 +871,12 @@ impl<'a> Robo<'a> {
                 return Ok(false);
             }
         };
+        let futuros = self.cfg.mercado == Mercado::Futuros;
         let pedido = PedidoEmissao {
-            decisao: self.decisao(&p.simbolo, candle_em, LadoOrdem::Venda, f),
+            decisao: self.decisao(&p.simbolo, candle_em, lado, f),
             tipo: TipoOrdem::Mercado,
             qtd,
-            reduzir_apenas: false,
+            reduzir_apenas: futuros,
             versao_politica: self.cfg.politica.versao().to_string(),
             reserva: None,
         };
@@ -534,6 +895,9 @@ impl<'a> Robo<'a> {
             qtd,
             resultado,
         });
+        if preenchida && futuros {
+            self.cancelar_stop(rel, p, agora)?;
+        }
         Ok(preenchida)
     }
 
@@ -542,6 +906,7 @@ impl<'a> Robo<'a> {
         &mut self,
         rel: &mut RelatorioCiclo,
         s: &Simbolo,
+        lado: Lado,
         candle_em: DateTime<Utc>,
         preco: Decimal,
         capital: Option<Decimal>,
@@ -557,6 +922,16 @@ impl<'a> Robo<'a> {
             );
             return Ok(());
         };
+        let futuros = self.cfg.mercado == Mercado::Futuros;
+        if futuros {
+            if self.stop_vivo(s)? {
+                Self::ignorar(rel, s, "stop anterior do robô ainda vivo na corretora");
+                return Ok(());
+            }
+            if !self.preparar(rel, s, agora)? {
+                return Ok(());
+            }
+        }
         let regras = match self.exchange.regras_simbolo(s) {
             Ok(r) => r,
             Err(e) => {
@@ -564,7 +939,8 @@ impl<'a> Robo<'a> {
                 return Ok(());
             }
         };
-        let bruta = tamanho_posicao(capital, preco, &self.cfg.risco, Decimal::ONE);
+        let alavancagem = Decimal::from(self.cfg.alavancagem);
+        let bruta = tamanho_posicao(capital, preco, &self.cfg.risco, alavancagem);
         let qtd = match regras.quantizar_qtd(bruta) {
             Ok(q) => q,
             Err(e) => {
@@ -576,11 +952,27 @@ impl<'a> Robo<'a> {
             Self::ignorar(rel, s, format!("entrada fora das regras: {e}"));
             return Ok(());
         }
-        let (stop, alvo) = precos_saida(preco, Lado::Comprado, &self.cfg.risco);
+        let (mut stop, mut alvo) = precos_saida(preco, lado, &self.cfg.risco);
+        if futuros {
+            // O disparo vai para a corretora: no passo de preço, para o lado da entrada (perda
+            // nunca maior que a do perfil).
+            let comprado = lado == Lado::Comprado;
+            stop = regras.preco_no_passo(stop, comprado);
+            alvo = alvo.map(|a| regras.preco_no_passo(a, !comprado));
+            let (stop_ok, alvo_ok) = match lado {
+                Lado::Comprado => (stop < preco, alvo.is_none_or(|a| a > preco)),
+                Lado::Vendido => (stop > preco, alvo.is_none_or(|a| a < preco)),
+            };
+            if stop <= Decimal::ZERO || !stop_ok || !alvo_ok {
+                Self::ignorar(rel, s, "stop ou alvo no passo de preço cai na entrada");
+                return Ok(());
+            }
+        }
         let protecao = Protecao { stop, alvo };
-        let valor = qtd * preco;
+        // Futuros: a reserva é a margem (no spot, alavancagem 1: o valor todo).
+        let valor = qtd * preco / alavancagem;
         let pedido = PedidoEmissao {
-            decisao: self.decisao(s, candle_em, LadoOrdem::Compra, Finalidade::Entrada),
+            decisao: self.decisao(s, candle_em, lado.ordem_abertura(), Finalidade::Entrada),
             tipo: TipoOrdem::Mercado,
             qtd,
             reduzir_apenas: false,
@@ -594,6 +986,7 @@ impl<'a> Robo<'a> {
         let venue = self.cfg.venue.as_str();
         let moeda = self.cfg.moeda_cotacao.as_str();
         let posicoes = u32::try_from(posicoes_abertas).unwrap_or(u32::MAX);
+        let mercado = self.cfg.mercado;
         let decidir = |e: &ExposicaoReservada| {
             let situacao = SituacaoVenue {
                 posicoes_abertas: posicoes,
@@ -607,8 +1000,8 @@ impl<'a> Robo<'a> {
                 &situacao,
                 &PedidoRisco {
                     venue,
-                    mercado: Mercado::Spot,
-                    lado: Lado::Comprado,
+                    mercado,
+                    lado,
                     efeito: Efeito::Aumenta,
                     reserva: Some((moeda, valor)),
                     agora,

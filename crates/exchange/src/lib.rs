@@ -12,7 +12,7 @@ mod tipos;
 pub use falsa::{Cancelamento, Comportamento, ExchangeFalsa, Metodo};
 pub use tipos::{
     Cursor, ErroConsulta, ErroEnvio, ErroQuantizacao, EstadoRemoto, Fill, Funding,
-    OrdemAbertaConta, OrdemRemota, PedidoOrdem, PosicaoCorretora, RegrasSimbolo,
+    OrdemAbertaConta, OrdemRemota, PedidoOrdem, PosicaoCorretora, PreparoFuturos, RegrasSimbolo,
     RespostaCancelamento, RespostaOrdem, Saldo,
 };
 
@@ -91,6 +91,20 @@ pub trait Exchange {
     fn posicao_futuros(&self, simbolo: &Simbolo) -> Result<PosicaoCorretora, ErroConsulta> {
         let _ = simbolo;
         Err(ErroConsulta::NaoSuportada("posição de futuros".to_owned()))
+    }
+
+    /// Pede margem isolada e a `alavancagem` para o símbolo e devolve o que a corretora ficou
+    /// usando (R8.D3). Não é ordem: repetir não abre nem fecha nada. Quem chama confere a
+    /// resposta e não opera o símbolo se ela não bater.
+    fn preparar_futuros(
+        &self,
+        simbolo: &Simbolo,
+        alavancagem: u32,
+    ) -> Result<PreparoFuturos, ErroConsulta> {
+        let _ = (simbolo, alavancagem);
+        Err(ErroConsulta::NaoSuportada(
+            "preparação de futuros".to_owned(),
+        ))
     }
 
     /// Pagamentos de funding do símbolo a partir de `desde` (inclusive), na ordem do instante.

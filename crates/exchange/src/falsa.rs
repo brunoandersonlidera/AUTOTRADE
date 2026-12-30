@@ -30,7 +30,8 @@ use autotrade_dominio::{
 use crate::Exchange;
 use crate::tipos::{
     Cursor, ErroConsulta, ErroEnvio, EstadoRemoto, Fill, OrdemAbertaConta, OrdemRemota,
-    PedidoOrdem, PosicaoCorretora, RegrasSimbolo, RespostaCancelamento, RespostaOrdem, Saldo,
+    PedidoOrdem, PosicaoCorretora, PreparoFuturos, RegrasSimbolo, RespostaCancelamento,
+    RespostaOrdem, Saldo,
 };
 
 /// Códigos e mensagens no estilo da Binance, para os testes do motor lerem algo realista.
@@ -88,6 +89,7 @@ pub enum Metodo {
     PrecoMarcacao,
     PosicaoFuturos,
     Fundings,
+    PrepararFuturos,
 }
 
 #[derive(Debug, Default)]
@@ -131,6 +133,11 @@ struct Estado {
     fundings_falhando: u32,
     fundings: Vec<Funding>,
     seq_funding: u64,
+    /// Teto de alavancagem por símbolo (a corretora devolve no máximo isto) e símbolos em que a
+    /// margem isolada não pega; por padrão, aceita o pedido como veio.
+    teto_alavancagem: HashMap<Simbolo, u32>,
+    sem_isolada: Vec<Simbolo>,
+    preparos_falhando: u32,
 }
 
 impl Estado {
@@ -673,6 +680,24 @@ impl ExchangeFalsa {
         self
     }
 
+    /// A corretora limita a alavancagem do símbolo a `teto` (devolve o menor dos dois).
+    pub fn limitar_alavancagem(&self, simbolo: &Simbolo, teto: u32) -> &Self {
+        self.estado().teto_alavancagem.insert(simbolo.clone(), teto);
+        self
+    }
+
+    /// A margem do símbolo fica cruzada, mesmo pedindo isolada.
+    pub fn recusar_isolada(&self, simbolo: &Simbolo) -> &Self {
+        self.estado().sem_isolada.push(simbolo.clone());
+        self
+    }
+
+    /// As próximas `n` preparações falham.
+    pub fn falhar_preparos(&self, n: u32) -> &Self {
+        self.estado().preparos_falhando = n;
+        self
+    }
+
     /// As próximas `n` consultas de funding falham.
     pub fn falhar_fundings(&self, n: u32) -> &Self {
         self.estado().fundings_falhando = n;
@@ -991,6 +1016,24 @@ impl Exchange for ExchangeFalsa {
             simbolo: simbolo.clone(),
             qtd,
             entrada,
+        })
+    }
+
+    fn preparar_futuros(
+        &self,
+        simbolo: &Simbolo,
+        alavancagem: u32,
+    ) -> Result<PreparoFuturos, ErroConsulta> {
+        let mut e = self.estado();
+        e.contar(Metodo::PrepararFuturos);
+        if e.preparos_falhando > 0 {
+            e.preparos_falhando -= 1;
+            return Err(ErroConsulta::Indisponivel("falha programada".into()));
+        }
+        let teto = e.teto_alavancagem.get(simbolo).copied().unwrap_or(u32::MAX);
+        Ok(PreparoFuturos {
+            alavancagem: alavancagem.min(teto),
+            margem_isolada: !e.sem_isolada.contains(simbolo),
         })
     }
 
@@ -1790,6 +1833,29 @@ mod testes {
         std::time::Duration::from_secs(u64::try_from(h).unwrap() * 3600)
     }
 
+    #[test]
+    fn preparo_devolve_o_que_a_corretora_aceitou() {
+        let f = falsa();
+        let p = |f: &ExchangeFalsa, s: &Simbolo| f.preparar_futuros(s, 2).unwrap();
+        assert_eq!(
+            p(&f, &btc()),
+            PreparoFuturos {
+                alavancagem: 2,
+                margem_isolada: true
+            }
+        );
+        f.limitar_alavancagem(&btc(), 1).recusar_isolada(&eth());
+        assert_eq!(p(&f, &btc()).alavancagem, 1);
+        assert!(!p(&f, &eth()).margem_isolada);
+        assert_eq!(p(&f, &eth()).alavancagem, 2);
+        f.falhar_preparos(1);
+        assert!(matches!(
+            f.preparar_futuros(&btc(), 2),
+            Err(ErroConsulta::Indisponivel(_))
+        ));
+        assert_eq!(f.chamadas(Metodo::PrepararFuturos), 5);
+    }
+
     /// Só o obrigatório do trait: as consultas de futuros caem no padrão.
     struct SoSpot(ExchangeFalsa);
 
@@ -1848,6 +1914,10 @@ mod testes {
         nao(
             x.fundings(&btc(), DateTime::<Utc>::UNIX_EPOCH).map(drop),
             "funding",
+        );
+        nao(
+            x.preparar_futuros(&btc(), 2).map(drop),
+            "preparação de futuros",
         );
         assert_eq!(x.0.chamadas(Metodo::PrecoMarcacao), 0);
     }

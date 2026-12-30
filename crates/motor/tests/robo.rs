@@ -111,6 +111,8 @@ fn config(venue: &str) -> ConfigRobo {
         moeda_cotacao: "USDT".into(),
         timeframe: h1(),
         estrategia: EmaCross::nova(2, 4, None).unwrap(),
+        mercado: Mercado::Spot,
+        alavancagem: 1,
         politica: politica(&risco, venue, Some("1000")),
         risco,
         reconciliacao: Default::default(),

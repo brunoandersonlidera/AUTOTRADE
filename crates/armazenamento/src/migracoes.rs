@@ -448,6 +448,24 @@ CREATE TRIGGER stops_corretora_nao_apaga BEFORE DELETE ON stops_corretora
 BEGIN SELECT RAISE(ABORT, 'vínculo do stop não é apagado'); END;
 ";
 
+/// R8.D3: cancelamento pelo robô (o stop na corretora, na saída de futuros). No máximo uma
+/// tentativa por intenção, como o envio (CLAUDE.md, regra 5): a chave única impede a segunda.
+const V10: &str = "
+CREATE TABLE tentativas_cancelamento (
+    id           INTEGER PRIMARY KEY,
+    intencao_id  INTEGER NOT NULL UNIQUE REFERENCES intencoes (id),
+    iniciada_em  TEXT NOT NULL,
+    resultado    TEXT CHECK (resultado IN ('ACEITA','REJEITADA','DESCONHECIDO','LIMITE_TAXA')),
+    detalhe      TEXT,
+    concluida_em TEXT
+);
+CREATE TRIGGER tentativas_cancelamento_nao_apaga BEFORE DELETE ON tentativas_cancelamento
+BEGIN SELECT RAISE(ABORT, 'tentativa de cancelamento não é apagada'); END;
+CREATE TRIGGER tentativas_cancelamento_concluida_nao_muda
+BEFORE UPDATE ON tentativas_cancelamento WHEN OLD.resultado IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'tentativa de cancelamento concluída não muda'); END;
+";
+
 /// Migrações em ordem; versões começam em 1 e crescem de 1 em 1.
 pub(crate) const MIGRACOES: &[(i64, &str)] = &[
     (1, V1),
@@ -459,6 +477,7 @@ pub(crate) const MIGRACOES: &[(i64, &str)] = &[
     (7, V7),
     (8, V8),
     (9, V9),
+    (10, V10),
 ];
 
 pub(crate) fn ultima_versao() -> i64 {
