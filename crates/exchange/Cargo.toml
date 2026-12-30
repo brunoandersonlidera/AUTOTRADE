@@ -11,3 +11,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+autotrade-dominio.workspace = true
+thiserror.workspace = true

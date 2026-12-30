@@ -1,3 +1,62 @@
-//! Trait Exchange e ExchangeFalsa.
+//! Interface com a corretora (SPEC-005) e uma corretora falsa programável para os testes.
 //!
-//! Crate vazio criado na R0.D2; o conteúdo chega nas frentes seguintes (SPEC-005).
+//! A interface é síncrona; o adaptador real (crate `autotrade-binance`) pode usar `tokio` por
+//! dentro. Este crate não conhece HTTP nem abre conexão de rede. Só o emissor do `motor` chama
+//! [`Exchange::criar_ordem`], e nenhuma camada reenvia sozinha uma criação ou um cancelamento
+//! (CLAUDE.md, regra 5): um [`ErroEnvio::ResultadoDesconhecido`] vira `INCERTA` e vai para a
+//! reconciliação.
+
+mod falsa;
+mod tipos;
+
+pub use falsa::{Cancelamento, Comportamento, ExchangeFalsa, Metodo};
+pub use tipos::{
+    Cursor, ErroConsulta, ErroEnvio, EstadoRemoto, Fill, OrdemRemota, PedidoOrdem, RegrasSimbolo,
+    RespostaCancelamento, RespostaOrdem, Saldo,
+};
+
+use autotrade_dominio::config::Timeframe;
+use autotrade_dominio::{Candle, ClientOrderId, Simbolo};
+
+/// Operações com a corretora. `&self` em tudo: implementações guardam estado com mutabilidade
+/// interior (cliente HTTP, relógio, contadores).
+pub trait Exchange {
+    /// Envia uma ordem nova com o `client_order_id` do pedido. Chamada uma vez por intenção; um
+    /// erro [`ErroEnvio::ResultadoDesconhecido`] não autoriza reenvio.
+    fn criar_ordem(&self, pedido: &PedidoOrdem) -> Result<RespostaOrdem, ErroEnvio>;
+
+    /// Procura a ordem pelo `client_order_id`. `Ok(None)` = a corretora respondeu que não a
+    /// conhece; erro = não foi possível saber.
+    fn consultar_ordem_por_client_id(
+        &self,
+        simbolo: &Simbolo,
+        client_order_id: &ClientOrderId,
+    ) -> Result<Option<OrdemRemota>, ErroConsulta>;
+
+    /// Ordens do símbolo ainda vivas na corretora (`ABERTA` ou `PARCIAL`).
+    fn ordens_abertas(&self, simbolo: &Simbolo) -> Result<Vec<OrdemRemota>, ErroConsulta>;
+
+    /// Negócios (fills) do símbolo depois do cursor, na ordem em que aconteceram.
+    fn negocios(&self, simbolo: &Simbolo, desde: &Cursor) -> Result<Vec<Fill>, ErroConsulta>;
+
+    /// Saldos da conta.
+    fn saldos(&self) -> Result<Vec<Saldo>, ErroConsulta>;
+
+    /// Cancela a ordem pelo `client_order_id`. Também não é reenviado sozinho.
+    fn cancelar_ordem(
+        &self,
+        simbolo: &Simbolo,
+        client_order_id: &ClientOrderId,
+    ) -> Result<RespostaCancelamento, ErroEnvio>;
+
+    /// Últimos `limite` candles do símbolo, só os fechados.
+    fn candles(
+        &self,
+        simbolo: &Simbolo,
+        timeframe: Timeframe,
+        limite: usize,
+    ) -> Result<Vec<Candle>, ErroConsulta>;
+
+    /// Filtros de quantidade e preço do símbolo.
+    fn regras_simbolo(&self, simbolo: &Simbolo) -> Result<RegrasSimbolo, ErroConsulta>;
+}

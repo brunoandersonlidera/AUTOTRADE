@@ -140,6 +140,10 @@ dependencies = [
 [[package]]
 name = "autotrade-exchange"
 version = "0.1.0"
+dependencies = [
+ "autotrade-dominio",
+ "thiserror",
+]
 
 [[package]]
 name = "autotrade-indicadores"
