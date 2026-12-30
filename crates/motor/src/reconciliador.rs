@@ -3,12 +3,14 @@
 //! ciclo, e **nunca** chama `criar_ordem` nem `cancelar_ordem`.
 //!
 //! Regras:
-//! - Ordem **achada** é prova: a intenção vai para o estado que a corretora mostra, e a ordem e
-//!   os fills são gravados (fill repetido conta uma vez). Quando não há transição direta, o
-//!   caminho passa por `INCERTA` e `EM_CONCILIACAO`, sempre validado pelo domínio.
+//! - Ordem **achada** (e conferida: client id, símbolo, mercado e lado) é prova: a intenção vai
+//!   para o estado que a corretora mostra, e a ordem e os fills são gravados (fill repetido
+//!   conta uma vez). `CANCELADA`/`EXPIRADA` vão direto (R15); sem transição direta, o caminho
+//!   passa por `INCERTA` e `EM_CONCILIACAO`, sempre validado pelo domínio.
 //! - "Não encontrada" e consulta que falha são **inconclusivas**: `EM_ENVIO` vira `INCERTA`;
-//!   depois de N consultas inconclusivas espaçadas, `INCERTA` vira `EM_CONCILIACAO`, e o símbolo
-//!   fica bloqueado para novas entradas. Nenhuma quantidade de consultas negativas leva a
+//!   depois de N consultas inconclusivas espaçadas, `INCERTA` vira `EM_CONCILIACAO`. Enquanto
+//!   houver intenção em `EM_ENVIO`, `INCERTA` ou `EM_CONCILIACAO`, o símbolo fica bloqueado
+//!   para novas entradas (R16, no emissor). Nenhuma quantidade de consultas negativas leva a
 //!   `REJEITADA`: em `INCERTA` só uma rejeição mostrada pela corretora leva; em
 //!   `EM_CONCILIACAO` só o comando do operador (`Banco::rejeitar_por_operador`).
 //! - Limite de taxa na consulta interrompe o ciclo (as demais intenções ficam para o próximo).
@@ -47,6 +49,8 @@ pub struct ItemReconciliacao {
     pub decision_id: DecisionId,
     pub antes: EstadoOrdem,
     pub depois: EstadoOrdem,
+    /// Estados gravados neste ciclo, em ordem (vazio = nada mudou).
+    pub caminho: Vec<EstadoOrdem>,
     /// `None` quando a intenção não foi consultada neste ciclo (envio recente).
     pub consulta: Option<ResultadoConsulta>,
 }
@@ -82,10 +86,12 @@ pub fn reconciliar(
                 decision_id: did,
                 antes,
                 depois: antes,
+                caminho: Vec::new(),
                 consulta: None,
             });
             continue;
         }
+        let mut caminho = Vec::new();
         let consulta = exchange.consultar_ordem_por_client_id(i.simbolo(), i.client_order_id());
         let (resultado, depois) = match consulta {
             Ok(Some(o)) if ordem_desta_intencao(i, &o) => {
@@ -99,7 +105,14 @@ pub fn reconciliar(
                 if o.qtd_executada > autotrade_dominio::Decimal::ZERO {
                     rel.fills_novos += sincronizar_fills(banco, exchange, venue, i, agora)?;
                 }
-                let depois = levar_ao_estado(banco, &did, antes, o.estado.estado_local(), agora)?;
+                let depois = levar_ao_estado(
+                    banco,
+                    &did,
+                    antes,
+                    o.estado.estado_local(),
+                    agora,
+                    &mut caminho,
+                )?;
                 (ResultadoConsulta::Achada, depois)
             }
             Ok(Some(_)) => {
@@ -109,17 +122,17 @@ pub fn reconciliar(
                     "resposta de outra ordem",
                     agora,
                 )?;
-                let d = inconclusiva(banco, &did, antes, p, agora)?;
+                let d = inconclusiva(banco, &did, antes, p, agora, &mut caminho)?;
                 (ResultadoConsulta::Falhou, d)
             }
             Ok(None) => {
                 banco.registrar_consulta(&did, ResultadoConsulta::NaoEncontrada, "", agora)?;
-                let d = inconclusiva(banco, &did, antes, p, agora)?;
+                let d = inconclusiva(banco, &did, antes, p, agora, &mut caminho)?;
                 (ResultadoConsulta::NaoEncontrada, d)
             }
             Err(e) => {
                 banco.registrar_consulta(&did, ResultadoConsulta::Falhou, &e.to_string(), agora)?;
-                let d = inconclusiva(banco, &did, antes, p, agora)?;
+                let d = inconclusiva(banco, &did, antes, p, agora, &mut caminho)?;
                 rel.interrompido = matches!(e, ErroConsulta::LimiteTaxa { .. });
                 (ResultadoConsulta::Falhou, d)
             }
@@ -128,6 +141,7 @@ pub fn reconciliar(
             decision_id: did,
             antes,
             depois,
+            caminho,
             consulta: Some(resultado),
         });
         if rel.interrompido {
@@ -160,11 +174,13 @@ fn inconclusiva(
     antes: EstadoOrdem,
     p: &ParametrosReconciliacao,
     agora: DateTime<Utc>,
+    caminho: &mut Vec<EstadoOrdem>,
 ) -> Result<EstadoOrdem, ErroMotor> {
     let mut atual = antes;
     if atual == EstadoOrdem::EmEnvio {
         banco.transicionar(did, EstadoOrdem::Incerta, agora)?;
         atual = EstadoOrdem::Incerta;
+        caminho.push(atual);
     }
     if atual == EstadoOrdem::Incerta
         && inconclusivas_espacadas(banco, did, p.intervalo_entre_consultas)?
@@ -172,6 +188,7 @@ fn inconclusiva(
     {
         banco.transicionar(did, EstadoOrdem::EmConciliacao, agora)?;
         atual = EstadoOrdem::EmConciliacao;
+        caminho.push(atual);
     }
     Ok(atual)
 }
@@ -200,8 +217,8 @@ fn inconclusivas_espacadas(
     Ok(n)
 }
 
-/// Leva a intenção ao estado que a corretora mostra. Sem transição direta, passa por
-/// `INCERTA` e `EM_CONCILIACAO` (R13). `EM_CONCILIACAO → REJEITADA` não é feito aqui: fica
+/// Leva a intenção ao estado que a corretora mostra, direto quando o domínio permite (R13,
+/// R15). Sem transição direta, passa por `INCERTA` e `EM_CONCILIACAO`. `EM_CONCILIACAO → REJEITADA` não é feito aqui: fica
 /// para o operador.
 fn levar_ao_estado(
     banco: &mut Banco,
@@ -209,6 +226,7 @@ fn levar_ao_estado(
     antes: EstadoOrdem,
     destino: EstadoOrdem,
     agora: DateTime<Utc>,
+    caminho: &mut Vec<EstadoOrdem>,
 ) -> Result<EstadoOrdem, ErroMotor> {
     let mut atual = antes;
     for _ in 0..3 {
@@ -234,6 +252,7 @@ fn levar_ao_estado(
         };
         banco.transicionar(did, passo, agora)?;
         atual = passo;
+        caminho.push(atual);
     }
     Ok(atual)
 }

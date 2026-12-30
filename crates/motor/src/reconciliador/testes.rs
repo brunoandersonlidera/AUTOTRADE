@@ -177,6 +177,7 @@ fn aceite_timeout_reinicio_uma_chamada_uma_posicao() {
             decision_id: did(),
             antes: EstadoOrdem::Incerta,
             depois: EstadoOrdem::Preenchida,
+            caminho: vec![EstadoOrdem::Preenchida],
             consulta: Some(ResultadoConsulta::Achada),
         }]
     );
@@ -401,7 +402,7 @@ fn visibilidade_atrasada_resolve_antes_de_conciliar() {
 }
 
 #[test]
-fn cancelada_na_corretora_passa_por_conciliacao() {
+fn cancelada_na_corretora_vai_direto_r15() {
     let mut b = Banco::em_memoria().unwrap();
     let f = falsa();
     f.programar(Comportamento::AceitarETimeout);
@@ -416,6 +417,8 @@ fn cancelada_na_corretora_passa_por_conciliacao() {
     .unwrap();
     let rel = ciclo(&mut b, &f, 60);
     assert_eq!(rel.itens[0].depois, EstadoOrdem::Cancelada);
+    // R15: direto de INCERTA, sem passar por EM_CONCILIACAO.
+    assert_eq!(rel.itens[0].caminho, vec![EstadoOrdem::Cancelada]);
     assert_eq!(rel.fills_novos, 0);
 }
 
@@ -495,7 +498,8 @@ fn limite_de_taxa_interrompe_o_ciclo() {
     f.programar(Comportamento::Timeout)
         .programar(Comportamento::Timeout);
     emitir(&mut b, &f, "binance", &pedido(), t(0)).unwrap();
-    let outra = pedido_de(decisao(11, LadoOrdem::Compra, Finalidade::Entrada));
+    // Saída: entradas no símbolo estão bloqueadas pela primeira (R16).
+    let outra = pedido_de(decisao(11, LadoOrdem::Venda, Finalidade::Saida));
     emitir(&mut b, &f, "binance", &outra, t(0)).unwrap();
     f.limitar_consultas(1);
     let rel = ciclo(&mut b, &f, 60);
@@ -539,10 +543,11 @@ fn reconciliador_nunca_cria_nem_cancela() {
     assert_eq!(f.chamadas(Metodo::CancelarOrdem), 0);
 }
 
-/// Corretora que devolve a ordem com o lado trocado (resposta de outra ordem).
-struct LadoTrocado<'a>(&'a ExchangeFalsa);
+/// Corretora que adultera a ordem devolvida pela consulta (resposta de outra ordem).
+type Adulteracao = fn(&mut OrdemRemota);
+struct Adulterada<'a>(&'a ExchangeFalsa, Adulteracao);
 
-impl Exchange for LadoTrocado<'_> {
+impl Exchange for Adulterada<'_> {
     fn criar_ordem(
         &self,
         p: &PedidoOrdem,
@@ -555,7 +560,7 @@ impl Exchange for LadoTrocado<'_> {
         id: &ClientOrderId,
     ) -> Result<Option<OrdemRemota>, ErroConsulta> {
         Ok(self.0.consultar_ordem_por_client_id(s, id)?.map(|mut o| {
-            o.lado = LadoOrdem::Venda;
+            (self.1)(&mut o);
             o
         }))
     }
@@ -597,14 +602,198 @@ impl Exchange for LadoTrocado<'_> {
 
 #[test]
 fn ordem_que_nao_e_desta_intencao_nao_e_prova() {
+    let casos: [(&str, Adulteracao); 4] = [
+        ("client id", |o| {
+            o.client_order_id = ClientOrderId::novo("lat1-outra").unwrap()
+        }),
+        ("símbolo", |o| {
+            o.simbolo = Simbolo::novo("ETH", "USDT").unwrap()
+        }),
+        ("mercado", |o| o.mercado = Mercado::Futuros),
+        ("lado", |o| o.lado = LadoOrdem::Venda),
+    ];
+    for (nome, mudar) in casos {
+        let mut b = Banco::em_memoria().unwrap();
+        let f = falsa();
+        f.programar(Comportamento::AceitarETimeout);
+        emitir(&mut b, &f, "binance", &pedido(), t(0)).unwrap();
+        let x = Adulterada(&f, mudar);
+        let rel = reconciliar(&mut b, &x, "binance", &params(), t(60)).unwrap();
+        assert_eq!(
+            rel.itens[0].consulta,
+            Some(ResultadoConsulta::Falhou),
+            "{nome}"
+        );
+        assert_eq!(rel.itens[0].depois, EstadoOrdem::Incerta, "{nome}");
+        assert_eq!(b.ordem(&did()).unwrap(), None, "{nome}");
+        assert_eq!(b.total_fills().unwrap(), 0, "{nome}");
+    }
+}
+
+#[test]
+fn relogio_voltando_nao_consulta_em_envio() {
+    let mut b = Banco::em_memoria().unwrap();
+    let f = falsa();
+    em_envio_apos_queda(&mut b, &f, true);
+    // `agora` antes de `atualizada_em` (relógio ajustado para trás): trata como recente.
+    let rel = ciclo(&mut b, &f, -100);
+    assert_eq!(rel.itens[0].consulta, None);
+    assert_eq!(rel.itens[0].depois, EstadoOrdem::EmEnvio);
+    assert_eq!(f.chamadas(Metodo::ConsultarOrdem), 0);
+}
+
+// --- R15 e R16 -------------------------------------------------------------------------------
+
+fn futuros(dec: Decisao) -> Decisao {
+    Decisao {
+        mercado: Mercado::Futuros,
+        ..dec
+    }
+}
+
+#[test]
+fn entrada_bloqueada_com_anterior_incerta_saida_e_stop_seguem() {
+    let mut b = Banco::em_memoria().unwrap();
+    let f = falsa();
+    f.programar(Comportamento::Timeout);
+    let primeira = pedido_de(futuros(decisao(10, LadoOrdem::Compra, Finalidade::Entrada)));
+    assert!(matches!(
+        emitir(&mut b, &f, "binance", &primeira, t(0)).unwrap(),
+        ResultadoEmissao::Incerta { .. }
+    ));
+    // Nova entrada no mesmo símbolo, em qualquer lado: bloqueada sem gravar nem enviar.
+    for lado in [LadoOrdem::Compra, LadoOrdem::Venda] {
+        let nova = pedido_de(futuros(decisao(11, lado, Finalidade::Entrada)));
+        assert!(matches!(
+            emitir(&mut b, &f, "binance", &nova, t(1)).unwrap(),
+            ResultadoEmissao::Bloqueada { .. }
+        ));
+        assert_eq!(
+            b.intencao(&decision_id(&nova.decisao).unwrap()).unwrap(),
+            None
+        );
+    }
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), 1);
+    // Saída e stop seguem.
+    let mut saida = pedido_de(futuros(decisao(11, LadoOrdem::Venda, Finalidade::Saida)));
+    saida.reduzir_apenas = true;
+    assert!(matches!(
+        emitir(&mut b, &f, "binance", &saida, t(2)).unwrap(),
+        ResultadoEmissao::Aceita { .. }
+    ));
+    assert!(matches!(
+        emitir(&mut b, &f, "binance", &stop_futuros(), t(3)).unwrap(),
+        ResultadoEmissao::Aceita {
+            estado: EstadoOrdem::Aberta,
+            ..
+        }
+    ));
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), 3);
+    // O spot do mesmo par é outro mercado: livre.
+    assert!(matches!(
+        emitir(&mut b, &f, "binance", &pedido(), t(4)).unwrap(),
+        ResultadoEmissao::Aceita { .. }
+    ));
+}
+
+#[test]
+fn entrada_bloqueada_com_anterior_em_envio() {
+    let mut b = Banco::em_memoria().unwrap();
+    let f = falsa();
+    em_envio_apos_queda(&mut b, &f, false);
+    let nova = pedido_de(decisao(11, LadoOrdem::Compra, Finalidade::Entrada));
+    assert!(matches!(
+        emitir(&mut b, &f, "binance", &nova, t(1)).unwrap(),
+        ResultadoEmissao::Bloqueada { .. }
+    ));
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), 0);
+}
+
+#[test]
+fn expirada_no_envio_vai_direto_sem_bloquear() {
+    let mut b = Banco::em_memoria().unwrap();
+    let f = falsa();
+    f.programar(Comportamento::AceitarExpirada);
+    assert_eq!(
+        emitir(&mut b, &f, "binance", &pedido(), t(0)).unwrap(),
+        ResultadoEmissao::Aceita {
+            decision_id: did(),
+            estado: EstadoOrdem::Expirada,
+            fills_novos: 0
+        }
+    );
+    assert_eq!(estado(&b, &did()), EstadoOrdem::Expirada);
+    assert!(b.consultas(&did()).unwrap().is_empty());
+    assert!(
+        !b.simbolo_bloqueado(
+            "binance",
+            Ambiente::Demo,
+            "principal",
+            Mercado::Spot,
+            &btc()
+        )
+        .unwrap()
+    );
+    assert!(ciclo(&mut b, &f, 60).itens.is_empty());
+    let nova = pedido_de(decisao(11, LadoOrdem::Compra, Finalidade::Entrada));
+    assert!(matches!(
+        emitir(&mut b, &f, "binance", &nova, t(61)).unwrap(),
+        ResultadoEmissao::Aceita { .. }
+    ));
+}
+
+#[test]
+fn expirada_achada_em_incerta_vai_direto() {
     let mut b = Banco::em_memoria().unwrap();
     let f = falsa();
     f.programar(Comportamento::AceitarETimeout);
-    emitir(&mut b, &f, "binance", &pedido(), t(0)).unwrap();
-    let x = LadoTrocado(&f);
-    let rel = reconciliar(&mut b, &x, "binance", &params(), t(60)).unwrap();
-    assert_eq!(rel.itens[0].consulta, Some(ResultadoConsulta::Falhou));
-    assert_eq!(rel.itens[0].depois, EstadoOrdem::Incerta);
-    assert_eq!(b.ordem(&did()).unwrap(), None);
-    assert_eq!(b.total_fills().unwrap(), 0);
+    let p = stop_futuros();
+    emitir(&mut b, &f, "binance", &p, t(0)).unwrap();
+    let did = decision_id(&p.decisao).unwrap();
+    f.forcar_estado(
+        &btc(),
+        &client_order_id(&did).unwrap(),
+        EstadoRemoto::Expirada,
+    )
+    .unwrap();
+    let rel = ciclo(&mut b, &f, 60);
+    assert_eq!(rel.itens[0].caminho, vec![EstadoOrdem::Expirada]);
+}
+
+#[test]
+fn retomada_de_entrada_preparada_respeita_o_bloqueio() {
+    // A entrada A caiu em PREPARADA (nada foi à rede). Depois, a entrada B do mesmo símbolo
+    // ficou INCERTA. Retomar A agora poderia dobrar a posição: fica bloqueada.
+    let mut b = Banco::em_memoria().unwrap();
+    let f = falsa();
+    let a = pedido();
+    let did_a = decision_id(&a.decisao).unwrap();
+    let i = Intencao::nova(NovaIntencao {
+        decision_id: did_a.clone(),
+        client_order_id: client_order_id(&did_a).unwrap(),
+        ambiente: Ambiente::Demo,
+        conta: "principal".into(),
+        mercado: Mercado::Spot,
+        simbolo: btc(),
+        lado: LadoOrdem::Compra,
+        tipo: TipoOrdem::Mercado,
+        qtd: d("0.01"),
+        reduzir_apenas: false,
+        versao_politica: "risco-v1".into(),
+        criada_em: t(0),
+    })
+    .unwrap();
+    b.inserir_entrada("binance", &i, None).unwrap();
+    f.programar(Comportamento::Timeout);
+    let pb = pedido_de(decisao(11, LadoOrdem::Compra, Finalidade::Entrada));
+    assert!(matches!(
+        emitir(&mut b, &f, "binance", &pb, t(1)).unwrap(),
+        ResultadoEmissao::Incerta { .. }
+    ));
+    assert!(matches!(
+        emitir(&mut b, &f, "binance", &a, t(2)).unwrap(),
+        ResultadoEmissao::Bloqueada { .. }
+    ));
+    assert_eq!(estado(&b, &did_a), EstadoOrdem::Preparada);
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), 1);
 }

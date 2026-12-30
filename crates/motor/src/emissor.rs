@@ -1,7 +1,8 @@
 //! Emissor: transforma uma decisão em, no máximo, um envio à corretora (SPEC-003 R1–R5).
 //!
 //! 1. `decision_id` determinístico a partir da decisão; `client_order_id` derivado dele.
-//! 2. Entrada num símbolo bloqueado (intenção em `EM_CONCILIACAO`, R13) não é gravada nem
+//! 2. Entrada num símbolo bloqueado (intenção em `EM_ENVIO`, `INCERTA` ou `EM_CONCILIACAO`,
+//!    R13 e R16) não é gravada nem
 //!    enviada (`Bloqueada`); saídas e stops seguem. Intenção (e reserva) gravadas em `PREPARADA`. Se a decisão já existe, nada é enviado de
 //!    novo; só uma intenção ainda em `PREPARADA` (queda antes de `EM_ENVIO`, sem rede) segue.
 //! 3. `EM_ENVIO` e a tentativa gravados na mesma transação, **antes** da rede.
@@ -147,7 +148,8 @@ pub enum ResultadoEmissao {
         decision_id: DecisionId,
         tentar_apos: std::time::Duration,
     },
-    /// Entrada num símbolo com intenção em `EM_CONCILIACAO` (R13): nada gravado nem enviado.
+    /// Entrada num símbolo com intenção em `EM_ENVIO`, `INCERTA` ou `EM_CONCILIACAO` (R13, R16):
+    /// nada gravado nem enviado.
     Bloqueada { decision_id: DecisionId },
     /// A decisão já tinha sido enviada (ou está sendo): nenhuma chamada à corretora.
     JaExistia {
@@ -228,13 +230,7 @@ fn preparar(
 ) -> Result<Preparo, ErroMotor> {
     let did = decision_id(&pedido.decisao)?;
     let dec = &pedido.decisao;
-    if dec.finalidade == Finalidade::Entrada
-        && banco.simbolo_bloqueado(venue, dec.ambiente, &dec.conta, dec.mercado, &dec.simbolo)?
-    {
-        return Ok(Preparo::JaExistia(ResultadoEmissao::Bloqueada {
-            decision_id: did,
-        }));
-    }
+    let entrada = dec.finalidade == Finalidade::Entrada;
     let nova = Intencao::nova(NovaIntencao {
         decision_id: did.clone(),
         client_order_id: client_order_id(&did)?,
@@ -251,9 +247,23 @@ fn preparar(
     })?;
 
     // 2. Grava a intenção. Se já existe, vale a gravada (a primeira decisão).
-    match banco.inserir_intencao(venue, &nova, pedido.reserva.as_ref()) {
+    // Entrada: a checagem do bloqueio (R16) e a gravação são uma transação só.
+    let gravado = if entrada {
+        banco.inserir_entrada(venue, &nova, pedido.reserva.as_ref())
+    } else {
+        banco.inserir_intencao(venue, &nova, pedido.reserva.as_ref())
+    };
+    match gravado {
         Ok(()) => Ok(Preparo::Pronta(nova)),
+        Err(ErroArmazenamento::SimboloBloqueado(_)) => {
+            Ok(Preparo::JaExistia(ResultadoEmissao::Bloqueada {
+                decision_id: did,
+            }))
+        }
         Err(ErroArmazenamento::Duplicada(_)) => match banco.intencao(&did)? {
+            // Retomada de uma intenção que caiu antes de EM_ENVIO. Para entradas, chegar aqui
+            // já prova que o símbolo estava livre: `inserir_entrada` confere o bloqueio antes
+            // de acusar `Duplicada`.
             Some(g) if g.intencao.estado() == EstadoOrdem::Preparada && g.venue == venue => {
                 Ok(Preparo::Pronta(g.intencao))
             }

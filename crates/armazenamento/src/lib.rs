@@ -41,6 +41,9 @@ pub enum ErroArmazenamento {
     EsquemaMaisNovo { banco: i64, conhecida: i64 },
     #[error("operação inválida: {0}")]
     Invalida(&'static str),
+    /// Entrada recusada: o símbolo tem intenção com resultado desconhecido (R16).
+    #[error("símbolo bloqueado para entradas: {0}")]
+    SimboloBloqueado(String),
 }
 
 type Res<T> = Result<T, ErroArmazenamento>;
@@ -236,6 +239,29 @@ impl Banco {
         i: &Intencao,
         reserva: Option<&NovaReserva>,
     ) -> Res<()> {
+        self.inserir(venue, i, reserva, false)
+    }
+
+    /// Como [`Banco::inserir_intencao`], para uma **entrada**: na mesma transação, recusa com
+    /// `SimboloBloqueado` se outra intenção do símbolo (mesma venue, ambiente, conta e mercado)
+    /// estiver em `EM_ENVIO`, `INCERTA` ou `EM_CONCILIACAO` (R16). A própria decisão não conta:
+    /// gravá-la de novo continua dando `Duplicada`.
+    pub fn inserir_entrada(
+        &mut self,
+        venue: &str,
+        i: &Intencao,
+        reserva: Option<&NovaReserva>,
+    ) -> Res<()> {
+        self.inserir(venue, i, reserva, true)
+    }
+
+    fn inserir(
+        &mut self,
+        venue: &str,
+        i: &Intencao,
+        reserva: Option<&NovaReserva>,
+        exigir_simbolo_livre: bool,
+    ) -> Res<()> {
         if venue.trim().is_empty() {
             return Err(ErroArmazenamento::Invalida("venue vazio"));
         }
@@ -259,6 +285,19 @@ impl Banco {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if exigir_simbolo_livre
+            && simbolo_pendente(
+                &tx,
+                venue,
+                i.ambiente(),
+                i.conta(),
+                i.mercado(),
+                i.simbolo(),
+                Some(i.decision_id()),
+            )?
+        {
+            return Err(ErroArmazenamento::SimboloBloqueado(i.simbolo().to_string()));
+        }
         tx.execute(
             "INSERT INTO intencoes (decision_id, venue, ambiente, conta, mercado, simbolo, lado,
                  tipo, disparo, qtd, reduzir_apenas, versao_politica, tipo_id_externo, id_externo,
@@ -901,8 +940,8 @@ impl Banco {
         Ok(linhas.collect::<Result<_, _>>()?)
     }
 
-    /// Há intenção em `EM_CONCILIACAO` neste símbolo da conta? Se houver, novas entradas no
-    /// símbolo ficam bloqueadas (R13).
+    /// Há intenção em `EM_ENVIO`, `INCERTA` ou `EM_CONCILIACAO` neste símbolo da conta? Se
+    /// houver, novas entradas no símbolo ficam bloqueadas (R13, R16).
     pub fn simbolo_bloqueado(
         &self,
         venue: &str,
@@ -911,18 +950,7 @@ impl Banco {
         mercado: Mercado,
         simbolo: &Simbolo,
     ) -> Res<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM intencoes WHERE venue = ?1 AND ambiente = ?2
-                 AND conta = ?3 AND mercado = ?4 AND simbolo = ?5 AND estado = 'EM_CONCILIACAO')",
-            params![
-                venue,
-                texto::ambiente(ambiente),
-                conta,
-                texto::mercado(mercado),
-                simbolo.to_string()
-            ],
-            |r| r.get(0),
-        )?)
+        simbolo_pendente(&self.conn, venue, ambiente, conta, mercado, simbolo, None)
     }
 
     // --- cursores --------------------------------------------------------------------------
@@ -1023,6 +1051,42 @@ fn ler_ordem(conn: &Connection, intencao_id: i64) -> Res<Option<OrdemGravada>> {
         })
     })
     .transpose()
+}
+
+/// Estados de resultado desconhecido que bloqueiam entradas no símbolo (R16).
+const ESTADOS_QUE_BLOQUEIAM: [EstadoOrdem; 3] = [
+    EstadoOrdem::EmEnvio,
+    EstadoOrdem::Incerta,
+    EstadoOrdem::EmConciliacao,
+];
+
+fn simbolo_pendente(
+    conn: &Connection,
+    venue: &str,
+    ambiente: Ambiente,
+    conta: &str,
+    mercado: Mercado,
+    simbolo: &Simbolo,
+    exceto: Option<&DecisionId>,
+) -> Res<bool> {
+    let [a, b, c] = ESTADOS_QUE_BLOQUEIAM.map(EstadoOrdem::nome);
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM intencoes WHERE venue = ?1 AND ambiente = ?2
+             AND conta = ?3 AND mercado = ?4 AND simbolo = ?5 AND estado IN (?6, ?7, ?8)
+             AND decision_id IS NOT ?9)",
+        params![
+            venue,
+            texto::ambiente(ambiente),
+            conta,
+            texto::mercado(mercado),
+            simbolo.to_string(),
+            a,
+            b,
+            c,
+            exceto.map(DecisionId::como_str),
+        ],
+        |r| r.get(0),
+    )?)
 }
 
 /// Quem pede a mudança de estado.

@@ -865,3 +865,60 @@ fn consultas_em_ordem_e_simbolo_bloqueado() {
         .unwrap();
     assert!(!bloq(&b, Mercado::Spot, "principal"));
 }
+
+#[test]
+fn entrada_bloqueada_por_intencao_pendente_r16() {
+    let mut b = Banco::em_memoria().unwrap();
+    let bloq = |b: &Banco| {
+        b.simbolo_bloqueado(
+            "binance",
+            Ambiente::Demo,
+            "principal",
+            Mercado::Spot,
+            &btc(),
+        )
+        .unwrap()
+    };
+    b.inserir_entrada("binance", &intencao("d1", "c1"), None)
+        .unwrap();
+    assert!(!bloq(&b), "PREPARADA não bloqueia (nada foi à rede)");
+    b.iniciar_envio(&did("d1"), t(1)).unwrap();
+    assert!(bloq(&b), "EM_ENVIO bloqueia");
+    assert!(matches!(
+        b.inserir_entrada("binance", &intencao("d2", "c2"), Some(&reserva("10"))),
+        Err(ErroArmazenamento::SimboloBloqueado(_))
+    ));
+    assert_eq!(b.intencao(&did("d2")).unwrap(), None);
+    // A própria decisão de novo continua Duplicada (não Bloqueada).
+    assert!(matches!(
+        b.inserir_entrada("binance", &intencao("d1", "c1"), None),
+        Err(ErroArmazenamento::Duplicada(_))
+    ));
+    b.transicionar(&did("d1"), EstadoOrdem::Incerta, t(2))
+        .unwrap();
+    assert!(bloq(&b), "INCERTA bloqueia");
+    assert!(matches!(
+        b.inserir_entrada("binance", &intencao("d2", "c2"), None),
+        Err(ErroArmazenamento::SimboloBloqueado(_))
+    ));
+    // Saídas e stops usam inserir_intencao, que não bloqueia.
+    b.inserir_intencao("binance", &intencao("d3", "c3"), None)
+        .unwrap();
+    // Outra conta, mercado, ambiente ou venue: livre.
+    let mut n = nova("d4", "c4");
+    n.conta = "outra".into();
+    b.inserir_entrada("binance", &Intencao::nova(n).unwrap(), None)
+        .unwrap();
+    let mut n = nova("d5", "c5");
+    n.ambiente = Ambiente::Producao;
+    b.inserir_entrada("binance", &Intencao::nova(n).unwrap(), None)
+        .unwrap();
+    b.inserir_entrada("outra-venue", &intencao("d6", "c6"), None)
+        .unwrap();
+    // Resolvida, libera.
+    b.transicionar(&did("d1"), EstadoOrdem::Expirada, t(3))
+        .unwrap();
+    assert!(!bloq(&b));
+    b.inserir_entrada("binance", &intencao("d2", "c2"), None)
+        .unwrap();
+}

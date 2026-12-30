@@ -36,6 +36,8 @@ pub enum Comportamento {
     AceitarETimeout,
     /// Aceita com execução parcial de `qtd` (menor que a do pedido); a ordem fica `PARCIAL`.
     AceitarParcial { qtd: Decimal },
+    /// Aceita e responde a ordem já `EXPIRED`, sem execução (ex.: mercado sem liquidez).
+    AceitarExpirada,
     /// Recusa por filtro (código -1013); nada é registrado.
     RejeitarPorFiltro,
     /// A requisição não chega à corretora e o cliente vê timeout: nada é registrado.
@@ -392,6 +394,14 @@ impl Exchange for ExchangeFalsa {
                 Err(ErroEnvio::ResultadoDesconhecido(
                     "timeout lendo a resposta".to_owned(),
                 ))
+            }
+            Comportamento::AceitarExpirada => {
+                let mut r = e.registrar(p, None)?;
+                if let Some(o) = e.ordens.last_mut() {
+                    o.estado = EstadoRemoto::Expirada;
+                }
+                r.ordem.estado = EstadoRemoto::Expirada;
+                Ok(r)
             }
             Comportamento::AceitarParcial { qtd } => {
                 if qtd <= Decimal::ZERO || qtd >= p.qtd {

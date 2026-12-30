@@ -76,8 +76,9 @@ impl EstadoOrdem {
         )
     }
 
-    /// Tabela de transições permitidas da SPEC-003 (lista em texto, seção "Estados locais", e
-    /// R13 para a saída de `EM_CONCILIACAO`).
+    /// Tabela de transições permitidas da SPEC-003 (lista em texto, seção "Estados locais";
+    /// R13 para a saída de `EM_CONCILIACAO`; R15 para `CANCELADA`/`EXPIRADA` direto de
+    /// `EM_ENVIO` e `INCERTA`).
     /// Só mudanças de estado; a repetição do mesmo estado é tratada em [`EstadoOrdem::validar`].
     pub fn pode_ir_para(self, para: EstadoOrdem) -> bool {
         use EstadoOrdem::*;
@@ -89,6 +90,8 @@ impl EstadoOrdem {
                     Incerta,
                     Aberta | Parcial | Preenchida | Rejeitada | EmConciliacao
                 )
+                // R15: a corretora mostrar CANCELED/EXPIRED é prova.
+                | (EmEnvio | Incerta, Cancelada | Expirada)
                 | (Aberta, Parcial | Preenchida | Cancelada | Expirada)
                 | (Parcial, Preenchida | Cancelada | Expirada)
                 // R13: encontrar a ordem é prova; REJEITADA só por comando do operador, que
@@ -347,8 +350,8 @@ mod testes {
         (Parcial, Cancelada),
     ];
     // (Parcial, Expirada) também está no texto da SPEC-003 ("ABERTA/PARCIAL → ... EXPIRADA").
-    // EM_CONCILIACAO → ...: SPEC-003 R13 (R4.D1).
-    const VALIDAS_EXTRA: [(EstadoOrdem, EstadoOrdem); 7] = [
+    // EM_CONCILIACAO → ...: SPEC-003 R13 (R4.D1). EM_ENVIO/INCERTA → CANCELADA/EXPIRADA: R15.
+    const VALIDAS_EXTRA: [(EstadoOrdem, EstadoOrdem); 11] = [
         (Parcial, Expirada),
         (EmConciliacao, Aberta),
         (EmConciliacao, Parcial),
@@ -356,6 +359,10 @@ mod testes {
         (EmConciliacao, Cancelada),
         (EmConciliacao, Expirada),
         (EmConciliacao, Rejeitada),
+        (EmEnvio, Cancelada),
+        (EmEnvio, Expirada),
+        (Incerta, Cancelada),
+        (Incerta, Expirada),
     ];
 
     fn e_valida(de: EstadoOrdem, para: EstadoOrdem) -> bool {
@@ -385,7 +392,7 @@ mod testes {
                 }
             }
         }
-        assert_eq!(rejeitadas, 100 - 24);
+        assert_eq!(rejeitadas, 100 - 28);
     }
 
     #[test]
