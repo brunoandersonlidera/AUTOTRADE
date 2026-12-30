@@ -238,6 +238,7 @@ fn reserva_nasce_com_a_intencao() {
             valor: d("20"),
             liberado: Decimal::ZERO,
             convertido: Decimal::ZERO,
+            devolvido: Decimal::ZERO,
             estado: "ATIVA".into(),
         })
     );
@@ -960,6 +961,7 @@ fn reserva_esperada(liberado: &str, convertido: &str, estado: &str) -> Reserva {
         valor: d("20"),
         liberado: d(liberado),
         convertido: d(convertido),
+        devolvido: Decimal::ZERO,
         estado: estado.into(),
     }
 }
@@ -993,15 +995,22 @@ fn cancelamento_parcial_libera_so_o_restante_r9() {
     assert_eq!(res(&b, "d1"), reserva_esperada("0", "5", "ATIVA"));
     assert_eq!(
         reservado(&b).reservado,
-        d("15"),
-        "o convertido sai do orçamento"
+        d("20"),
+        "o convertido continua comprometido enquanto a posição está aberta (P7)"
     );
     b.transicionar(&did("d1"), EstadoOrdem::Parcial, t(3))
         .unwrap();
     b.transicionar(&did("d1"), EstadoOrdem::Cancelada, t(4))
         .unwrap();
     assert_eq!(res(&b, "d1"), reserva_esperada("15", "5", "CONVERTIDA"));
-    assert_eq!(reservado(&b).reservas_ativas, 0);
+    assert_eq!(
+        reservado(&b),
+        ExposicaoReservada {
+            reservado: d("5"),
+            reservas_ativas: 0
+        },
+        "libera os 15 e os 5 da posição seguem comprometidos"
+    );
 }
 
 #[test]
@@ -1130,6 +1139,14 @@ fn gatilhos_protegem_a_reserva() {
     falha("UPDATE reservas SET estado = 'ATIVA', liberado = '0' WHERE id = 2");
     falha("UPDATE reservas SET convertido = '1' WHERE id = 2");
     falha("DELETE FROM reservas WHERE id = 1");
+    // R5.D4: a devolução pode mudar depois de encerrada; a marca de entrada nunca muda
+    c.execute("UPDATE reservas SET devolvido = '0' WHERE id = 2", [])
+        .unwrap();
+    let e = c
+        .execute("UPDATE intencoes SET entrada = 0 WHERE id = 1", [])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("imutáveis"), "{e}");
     // a ativa ainda pode converter e liberar
     c.execute("UPDATE reservas SET convertido = '1' WHERE id = 1", [])
         .unwrap();
@@ -1256,7 +1273,7 @@ fn exposicao_separa_venue_ambiente_conta_e_ativo() {
 }
 
 #[test]
-fn banco_na_versao_2_sobe_para_a_3_com_reserva_ativa() {
+fn banco_na_versao_2_sobe_com_reserva_ativa() {
     let p = Pasta::nova();
     {
         let mut c = Connection::open(p.banco()).unwrap();
@@ -1276,9 +1293,280 @@ fn banco_na_versao_2_sobe_para_a_3_com_reserva_ativa() {
         .unwrap();
     }
     let mut b = Banco::abrir(&p.banco()).unwrap();
-    assert_eq!(b.versao_esquema().unwrap(), 3);
+    assert_eq!(b.versao_esquema().unwrap(), migracoes::ultima_versao());
     assert_eq!(reservado(&b).reservado, d("20"));
     b.transicionar(&did("d1"), EstadoOrdem::Cancelada, t(5))
         .unwrap();
     assert_eq!(res(&b, "d1"), reserva_esperada("20", "0", "LIBERADA"));
+}
+
+// --- orçamento com posição aberta (R5.D4, SPEC-002 P7) ---------------------------------------
+
+fn entrada_de(b: &mut Banco, dd: &str, cid: &str, qtd: &str, valor: &str) {
+    let mut n = nova(dd, cid);
+    n.qtd = d(qtd);
+    b.inserir_entrada(
+        "binance",
+        &Intencao::nova(n).unwrap(),
+        Some(&reserva(valor)),
+    )
+    .unwrap();
+}
+
+/// Entrada já preenchida inteira (fill de compra de `qtd`).
+fn posicao(b: &mut Banco, dd: &str, cid: &str, qtd: &str, valor: &str) {
+    entrada_de(b, dd, cid, qtd, valor);
+    aberta(b, dd);
+    b.registrar_fill(&fill_de(cid, &format!("{cid}-e"), qtd))
+        .unwrap();
+    b.transicionar(&did(dd), EstadoOrdem::Preenchida, t(3))
+        .unwrap();
+}
+
+/// Saída do robô (venda, sem reserva), já aberta na corretora.
+fn saida(b: &mut Banco, dd: &str, cid: &str, qtd: &str) {
+    let mut n = nova(dd, cid);
+    n.qtd = d(qtd);
+    n.lado = LadoOrdem::Venda;
+    b.inserir_intencao("binance", &Intencao::nova(n).unwrap(), None)
+        .unwrap();
+    aberta(b, dd);
+}
+
+fn venda(cid: &str, id_negocio: &str, qtd: &str) -> Fill {
+    Fill {
+        lado: LadoOrdem::Venda,
+        ..fill_de(cid, id_negocio, qtd)
+    }
+}
+
+/// Tenta uma entrada nova com a conta do orçamento dentro da transação.
+fn cabe(b: &mut Banco, dd: &str, cid: &str, valor: &str, orcamento: &str) -> bool {
+    let (v, o) = (d(valor), d(orcamento));
+    b.inserir_entrada_avaliada("binance", &intencao(dd, cid), &reserva(valor), |e| {
+        if e.reservado + v <= o {
+            Ok(())
+        } else {
+            Err(())
+        }
+    })
+    .unwrap()
+    .is_ok()
+}
+
+#[test]
+fn posicao_aberta_conta_no_orcamento_ate_a_saida() {
+    let mut b = Banco::em_memoria().unwrap();
+    posicao(&mut b, "a", "ca", "2", "60");
+    assert_eq!(res(&b, "a").estado, "CONVERTIDA");
+    assert_eq!(
+        reservado(&b).reservado,
+        d("60"),
+        "a posição compromete os 60"
+    );
+    assert!(!cabe(&mut b, "n1", "cn1", "60", "100"), "60 + 60 > 100");
+    assert_eq!(b.intencao(&did("n1")).unwrap(), None);
+    // saída total preenchida: o convertido volta
+    saida(&mut b, "s", "cs", "2");
+    b.registrar_fill(&venda("cs", "s1", "2")).unwrap();
+    assert_eq!(res(&b, "a").devolvido, d("60"));
+    assert_eq!(res(&b, "a").comprometido(), Decimal::ZERO);
+    assert_eq!(reservado(&b).reservado, Decimal::ZERO);
+    assert!(cabe(&mut b, "n1", "cn1", "60", "100"));
+}
+
+#[test]
+fn saida_parcial_devolve_na_proporcao_da_quantidade() {
+    // 60 (2 BTC) + 40 (1 BTC) = 100; sair de 1 BTC fecha metade da primeira: volta 30.
+    let mut b = Banco::em_memoria().unwrap();
+    posicao(&mut b, "a", "ca", "2", "60");
+    posicao(&mut b, "b", "cb", "1", "40");
+    assert_eq!(reservado(&b).reservado, d("100"));
+    saida(&mut b, "s", "cs", "1");
+    b.registrar_fill(&venda("cs", "s1", "1")).unwrap();
+    assert_eq!(res(&b, "a").devolvido, d("30"));
+    assert_eq!(
+        res(&b, "b").devolvido,
+        Decimal::ZERO,
+        "a mais antiga primeiro"
+    );
+    assert!(!cabe(&mut b, "n1", "cn1", "30.00000001", "100"));
+    assert!(cabe(&mut b, "n1", "cn1", "30", "100"));
+}
+
+#[test]
+fn saida_atravessa_entradas_e_o_excesso_nao_conta() {
+    let mut b = Banco::em_memoria().unwrap();
+    posicao(&mut b, "a", "ca", "2", "60");
+    posicao(&mut b, "b", "cb", "1", "40");
+    saida(&mut b, "s", "cs", "3.5");
+    // 2,5: fecha a primeira inteira (60) e metade da segunda (20)
+    b.registrar_fill(&venda("cs", "s1", "2.5")).unwrap();
+    assert_eq!(
+        (res(&b, "a").devolvido, res(&b, "b").devolvido),
+        (d("60"), d("20"))
+    );
+    assert_eq!(reservado(&b).reservado, d("20"));
+    // mais 1, mas só 0,5 está aberto: devolve os 20 restantes e o excesso some
+    b.registrar_fill(&venda("cs", "s2", "1")).unwrap();
+    assert_eq!(
+        (res(&b, "a").devolvido, res(&b, "b").devolvido),
+        (d("60"), d("40"))
+    );
+    assert_eq!(reservado(&b).reservado, Decimal::ZERO);
+    // e a devolução nunca passa do convertido
+    for dd in ["a", "b"] {
+        assert!(res(&b, dd).devolvido <= res(&b, dd).convertido);
+    }
+}
+
+#[test]
+fn so_saida_do_robo_no_lado_oposto_e_na_mesma_conta_devolve() {
+    let mut b = Banco::em_memoria().unwrap();
+    posicao(&mut b, "a", "ca", "2", "60");
+    // venda sem intenção do robô (manual): o orçamento continua comprometido
+    b.registrar_fill(&venda("manual", "m1", "2")).unwrap();
+    // saída de outra conta
+    let mut n = nova("s1", "cs1");
+    n.conta = "outra".into();
+    n.lado = LadoOrdem::Venda;
+    b.inserir_intencao("binance", &Intencao::nova(n).unwrap(), None)
+        .unwrap();
+    let mut f = venda("cs1", "o1", "2");
+    f.conta = "outra".into();
+    b.registrar_fill(&f).unwrap();
+    // saída de futuros no mesmo símbolo
+    let mut n = nova("s2", "cs2");
+    n.mercado = Mercado::Futuros;
+    n.lado = LadoOrdem::Venda;
+    b.inserir_intencao("binance", &Intencao::nova(n).unwrap(), None)
+        .unwrap();
+    let mut f = venda("cs2", "fu1", "2");
+    f.mercado = Mercado::Futuros;
+    b.registrar_fill(&f).unwrap();
+    // "saída" do mesmo lado da entrada (compra) não fecha a compra
+    let mut n = nova("s3", "cs3");
+    n.qtd = d("2");
+    b.inserir_intencao("binance", &Intencao::nova(n).unwrap(), None)
+        .unwrap();
+    b.registrar_fill(&fill_de("cs3", "c1", "2")).unwrap();
+    assert_eq!(res(&b, "a").devolvido, Decimal::ZERO);
+    assert_eq!(reservado(&b).reservado, d("60"));
+}
+
+#[test]
+fn saida_antes_de_a_entrada_terminar_devolve_so_o_executado() {
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_de(&mut b, "a", "ca", "2", "60");
+    aberta(&mut b, "a");
+    b.registrar_fill(&fill_de("ca", "e1", "0.5")).unwrap(); // converte 15
+    saida(&mut b, "s", "cs", "2");
+    b.registrar_fill(&venda("cs", "s1", "2")).unwrap(); // só 0,5 aberto
+    let r = res(&b, "a");
+    assert_eq!((r.convertido, r.devolvido), (d("15"), d("15")));
+    assert_eq!(
+        reservado(&b).reservado,
+        d("45"),
+        "os 45 ainda esperam execução"
+    );
+    b.registrar_fill(&fill_de("ca", "e2", "1.5")).unwrap();
+    assert_eq!(res(&b, "a").comprometido(), d("45"), "e agora são posição");
+}
+
+#[test]
+fn banco_na_versao_3_sobe_e_marca_as_entradas_pelas_reservas() {
+    let p = Pasta::nova();
+    {
+        let mut c = Connection::open(p.banco()).unwrap();
+        assert_eq!(migracoes::migrar_ate(&mut c, 3).unwrap(), 3);
+        c.execute_batch(
+            "INSERT INTO intencoes (decision_id, venue, ambiente, conta, mercado, simbolo, lado,
+                 tipo, disparo, qtd, reduzir_apenas, versao_politica, tipo_id_externo, id_externo,
+                 estado, criada_em, atualizada_em)
+             VALUES ('a', 'binance', 'demo', 'principal', 'spot', 'BTC/USDT', 'compra',
+                 'mercado', NULL, '2', 0, 'risco-v1', 'client_order_id', 'ca',
+                 'PREENCHIDA', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                    ('s', 'binance', 'demo', 'principal', 'spot', 'BTC/USDT', 'venda',
+                 'mercado', NULL, '2', 0, 'risco-v1', 'client_order_id', 'cs',
+                 'ABERTA', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO reservas (intencao_id, venue, ambiente, conta, ativo, valor, liberado,
+                 convertido, estado, criada_em, atualizada_em)
+             VALUES (1, 'binance', 'demo', 'principal', 'USDT', '20', '0', '20', 'CONVERTIDA',
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+    let mut b = Banco::abrir(&p.banco()).unwrap();
+    assert_eq!(b.versao_esquema().unwrap(), 4);
+    assert_eq!(reservado(&b).reservado, d("20"));
+    b.registrar_fill(&venda("cs", "s1", "2")).unwrap();
+    assert_eq!(res(&b, "a").devolvido, d("20"));
+    assert_eq!(reservado(&b).reservado, Decimal::ZERO);
+}
+
+// --- base da perda diária (R5.D4, SPEC-002 P8) -----------------------------------------------
+
+fn base(b: &mut Banco, conta: &str, quando: DateTime<Utc>, capital: &str) -> BaseDia {
+    b.base_do_dia("binance", Ambiente::Demo, conta, quando, d(capital))
+        .unwrap()
+}
+
+#[test]
+fn base_do_dia_grava_uma_vez_e_sobrevive_ao_reinicio() {
+    let p = Pasta::nova();
+    let dia = |seg| t(seg).date_naive();
+    let esperada = |seg, cap: &str| BaseDia {
+        dia: dia(seg),
+        capital_inicio: d(cap),
+    };
+    {
+        let mut b = Banco::abrir(&p.banco()).unwrap();
+        assert_eq!(base(&mut b, "principal", t(0), "1000"), esperada(0, "1000"));
+        // mesmo dia, capital menor: a base fica
+        assert_eq!(base(&mut b, "principal", t(60), "940"), esperada(0, "1000"));
+    }
+    // reinício no mesmo dia: nova conexão, a base gravada continua
+    let mut b = Banco::abrir(&p.banco()).unwrap();
+    assert_eq!(
+        base(&mut b, "principal", t(120), "940"),
+        esperada(0, "1000")
+    );
+    // outra conta tem a própria base
+    assert_eq!(base(&mut b, "outra", t(120), "50"), esperada(0, "50"));
+    // virada do dia UTC: nova base
+    assert_eq!(
+        base(&mut b, "principal", t(86_400), "940"),
+        esperada(86_400, "940")
+    );
+    // relógio voltando para o dia anterior: mantém a do dia mais recente
+    assert_eq!(
+        base(&mut b, "principal", t(60), "2000"),
+        esperada(86_400, "940")
+    );
+}
+
+#[test]
+fn base_do_dia_e_imutavel_e_recusa_dado_invalido() {
+    let p = Pasta::nova();
+    let mut b = Banco::abrir(&p.banco()).unwrap();
+    base(&mut b, "principal", t(0), "1000");
+    for (venue, conta, cap) in [
+        ("", "c", "1"),
+        ("binance", " ", "1"),
+        ("binance", "c", "-1"),
+    ] {
+        assert!(matches!(
+            b.base_do_dia(venue, Ambiente::Demo, conta, t(0), d(cap)),
+            Err(ErroArmazenamento::Invalida(_))
+        ));
+    }
+    drop(b);
+    let c = Connection::open(p.banco()).unwrap();
+    for sql in [
+        "UPDATE dias_risco SET capital_inicio = '9999'",
+        "DELETE FROM dias_risco",
+    ] {
+        let e = c.execute(sql, []).unwrap_err().to_string();
+        assert!(e.contains("base do dia"), "{sql}: {e}");
+    }
 }

@@ -130,6 +130,9 @@ impl DiaRisco {
     /// Diferença deliberada da referência: com o relógio voltando para um dia anterior ao
     /// gravado, mantém o registro em vez de trocar a base (trocar afrouxaria o limite depois de
     /// uma perda). [`avaliar`] recusa aumentos enquanto o dia gravado não for o de hoje.
+    ///
+    /// Esta é a regra pura. Ao vivo, a base vem do banco (`Banco::base_do_dia`, mesma regra),
+    /// para um reinício no mesmo dia não trocar a base (SPEC-002 P8).
     pub fn atualizar(anterior: Option<&DiaRisco>, agora: DateTime<Utc>, capital: Decimal) -> Self {
         let hoje = agora.date_naive();
         match anterior {
@@ -156,7 +159,9 @@ pub struct SituacaoVenue {
     /// Capital estimado agora, na moeda do `capital_inicio` do dia.
     pub capital: Decimal,
     pub dia: DiaRisco,
-    /// Reservas ativas, por ativo (o que ainda não foi liberado nem convertido).
+    /// Orçamento comprometido, por ativo (SPEC-002 P7): o que as reservas ainda esperam
+    /// executar **mais** o convertido de posições abertas. O convertido só sai daqui com os
+    /// fills de saída (`Banco::exposicao_reservada`, campo `reservado`).
     pub reservado: BTreeMap<String, Decimal>,
 }
 

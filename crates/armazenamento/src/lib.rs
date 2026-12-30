@@ -24,6 +24,7 @@ use autotrade_dominio::{
     Ambiente, ClientOrderId, DateTime, Decimal, DecisionId, ErroDominio, EstadoOrdem, Fill,
     Intencao, LadoOrdem, Mercado, NovaIntencao, Simbolo, TipoOrdem, Transicao, Utc,
 };
+use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 /// `tipo_id_externo` das ordens de corretora.
@@ -74,6 +75,10 @@ fn duplicada(e: rusqlite::Error, o_que: impl FnOnce() -> String) -> ErroArmazena
 /// - `REJEITADA`, `CANCELADA` e `EXPIRADA` liberam o que não foi convertido (R9: reserva 20 e
 ///   fill de 0,5 de 2 → converte 5 e libera 15). O estado fica `CONVERTIDA` se algo foi
 ///   convertido e `LIBERADA` se nada foi.
+/// - O convertido continua **comprometido** enquanto a posição estiver aberta (SPEC-002 P7):
+///   volta ao orçamento (`devolvido`) com os fills das saídas e stops do robô no mesmo símbolo,
+///   venue, ambiente, conta e mercado, na proporção da quantidade encerrada, das entradas mais
+///   antigas para as mais novas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NovaReserva {
     pub ativo: String,
@@ -86,23 +91,39 @@ pub struct Reserva {
     pub valor: Decimal,
     pub liberado: Decimal,
     pub convertido: Decimal,
+    /// Parte do convertido que voltou ao orçamento com fills de saída (P7).
+    pub devolvido: Decimal,
     pub estado: String,
 }
 
 impl Reserva {
-    /// O que ainda ocupa o orçamento: `valor − liberado − convertido`.
+    /// O que ainda espera execução: `valor − liberado − convertido`.
     pub fn restante(&self) -> Decimal {
         self.valor - self.liberado - self.convertido
     }
+
+    /// O que ocupa o orçamento (P7): o restante mais o convertido de posição ainda aberta,
+    /// `valor − liberado − devolvido`.
+    pub fn comprometido(&self) -> Decimal {
+        self.valor - self.liberado - self.devolvido
+    }
 }
 
-/// O que está reservado numa venue, ambiente e conta, lido dentro da transação da entrada.
+/// O que está comprometido numa venue, ambiente e conta, lido dentro da transação da entrada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExposicaoReservada {
-    /// Soma do restante das reservas `ATIVAS` no ativo pedido.
+    /// Soma do comprometido ([`Reserva::comprometido`]) das reservas no ativo pedido: o que
+    /// espera execução mais o convertido em posições ainda abertas (SPEC-002 P7).
     pub reservado: Decimal,
     /// Reservas `ATIVAS` em qualquer ativo: as entradas que ainda não tiveram desfecho.
     pub reservas_ativas: u32,
+}
+
+/// Base da perda diária gravada (SPEC-002 P8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseDia {
+    pub dia: NaiveDate,
+    pub capital_inicio: Decimal,
 }
 
 /// Intenção lida do banco.
@@ -384,8 +405,9 @@ impl Banco {
         tx.execute(
             "INSERT INTO intencoes (decision_id, venue, ambiente, conta, mercado, simbolo, lado,
                  tipo, disparo, qtd, reduzir_apenas, versao_politica, tipo_id_externo, id_externo,
-                 estado, criada_em, atualizada_em)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
+                 estado, criada_em, atualizada_em, entrada)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16,
+                 ?17)",
             params![
                 i.decision_id().como_str(),
                 venue,
@@ -403,6 +425,7 @@ impl Banco {
                 i.client_order_id().como_str(),
                 i.estado().nome(),
                 criada,
+                exigir_simbolo_livre,
             ],
         )
         .map_err(|e| {
@@ -598,7 +621,7 @@ impl Banco {
         let r = self
             .conn
             .query_row(
-                "SELECT r.ativo, r.valor, r.liberado, r.convertido, r.estado
+                "SELECT r.ativo, r.valor, r.liberado, r.convertido, r.devolvido, r.estado
                  FROM reservas r JOIN intencoes i ON i.id = r.intencao_id
                  WHERE i.decision_id = ?1",
                 [d.como_str()],
@@ -609,20 +632,88 @@ impl Banco {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
                     ))
                 },
             )
             .optional()?;
-        r.map(|(ativo, valor, liberado, convertido, estado)| {
+        r.map(|(ativo, valor, liberado, convertido, devolvido, estado)| {
             Ok(Reserva {
                 ativo,
                 valor: texto::ler_decimal(&valor)?,
                 liberado: texto::ler_decimal(&liberado)?,
                 convertido: texto::ler_decimal(&convertido)?,
+                devolvido: texto::ler_decimal(&devolvido)?,
                 estado,
             })
         })
         .transpose()
+    }
+
+    // --- base da perda diária (SPEC-002 P8) -------------------------------------------------
+
+    /// A base da perda diária de hoje (dia UTC de `agora`) para a venue, ambiente e conta.
+    ///
+    /// Na primeira chamada do dia grava `capital` como base; as seguintes, em qualquer conexão
+    /// ou depois de reiniciar, devolvem a gravada. Com o relógio voltando para antes do último
+    /// dia gravado, devolve esse último (como `autotrade_risco::DiaRisco::atualizar`): trocar a
+    /// base afrouxaria o limite. Tudo numa transação `IMMEDIATE`: duas conexões no mesmo dia
+    /// gravam uma base só.
+    pub fn base_do_dia(
+        &mut self,
+        venue: &str,
+        ambiente: Ambiente,
+        conta: &str,
+        agora: DateTime<Utc>,
+        capital: Decimal,
+    ) -> Res<BaseDia> {
+        if venue.trim().is_empty() || conta.trim().is_empty() {
+            return Err(ErroArmazenamento::Invalida("venue ou conta vazios"));
+        }
+        if capital < Decimal::ZERO {
+            return Err(ErroArmazenamento::Invalida("capital negativo"));
+        }
+        let hoje = agora.date_naive();
+        let amb = texto::ambiente(ambiente);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ultima: Option<(String, String)> = tx
+            .query_row(
+                "SELECT dia, capital_inicio FROM dias_risco
+                 WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3
+                 ORDER BY dia DESC LIMIT 1",
+                params![venue, amb, conta],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((dia, cap)) = ultima {
+            let dia = NaiveDate::parse_from_str(&dia, "%Y-%m-%d")
+                .map_err(|_| ErroArmazenamento::Corrompido(format!("dia de risco {dia}")))?;
+            if hoje <= dia {
+                return Ok(BaseDia {
+                    dia,
+                    capital_inicio: texto::ler_decimal(&cap)?,
+                });
+            }
+        }
+        tx.execute(
+            "INSERT INTO dias_risco (venue, ambiente, conta, dia, capital_inicio, gravado_em)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                venue,
+                amb,
+                conta,
+                hoje.format("%Y-%m-%d").to_string(),
+                capital.to_string(),
+                texto::instante(agora)
+            ],
+        )?;
+        tx.commit()?;
+        Ok(BaseDia {
+            dia: hoje,
+            capital_inicio: capital,
+        })
     }
 
     // --- ordens ----------------------------------------------------------------------------
@@ -808,6 +899,7 @@ impl Banco {
             lancar(&f.ativo_comissao, "taxa", -f.comissao)?;
         }
         converter_reserva(&tx, f, &agora)?;
+        devolver_por_saida(&tx, f, &agora)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1247,9 +1339,11 @@ fn exposicao_reservada(
     conta: &str,
     ativo: &str,
 ) -> Res<ExposicaoReservada> {
+    // LIBERADA não compromete nada (liberado = valor, nada convertido).
     let mut st = conn.prepare(
-        "SELECT ativo, valor, liberado, convertido FROM reservas
-         WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND estado = 'ATIVA'",
+        "SELECT ativo, valor, liberado, devolvido, estado FROM reservas
+         WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3
+           AND estado IN ('ATIVA', 'CONVERTIDA')",
     )?;
     let linhas = st.query_map(params![venue, texto::ambiente(ambiente), conta], |r| {
         Ok((
@@ -1257,6 +1351,7 @@ fn exposicao_reservada(
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
         ))
     })?;
     let mut e = ExposicaoReservada {
@@ -1264,13 +1359,15 @@ fn exposicao_reservada(
         reservas_ativas: 0,
     };
     for l in linhas {
-        let (a, valor, liberado, convertido) = l?;
-        e.reservas_ativas = e.reservas_ativas.saturating_add(1);
+        let (a, valor, liberado, devolvido, estado) = l?;
+        if estado == "ATIVA" {
+            e.reservas_ativas = e.reservas_ativas.saturating_add(1);
+        }
         if a == ativo {
-            let restante = texto::ler_decimal(&valor)?
+            let comprometido = texto::ler_decimal(&valor)?
                 - texto::ler_decimal(&liberado)?
-                - texto::ler_decimal(&convertido)?;
-            e.reservado = e.reservado.checked_add(restante).ok_or_else(estouro)?;
+                - texto::ler_decimal(&devolvido)?;
+            e.reservado = e.reservado.checked_add(comprometido).ok_or_else(estouro)?;
         }
     }
     Ok(e)
@@ -1348,6 +1445,111 @@ fn converter_reserva(conn: &Connection, f: &Fill, agora: &str) -> Res<()> {
             "UPDATE reservas SET convertido = ?1, atualizada_em = ?2 WHERE id = ?3",
             params![proporcional.to_string(), agora, id],
         )?;
+    }
+    Ok(())
+}
+
+/// Depois de um fill novo de **saída ou stop do robô** (intenção com `entrada = 0`): devolve
+/// ao orçamento o convertido das entradas no lado oposto (mesmo símbolo, venue, ambiente, conta
+/// e mercado), na proporção da quantidade encerrada, das mais antigas para as mais novas
+/// (SPEC-002 P7). Fill sem intenção do robô (operação manual) não devolve nada: o orçamento
+/// fica comprometido, que é o lado seguro. Saída maior que as posições do robô devolve tudo, e
+/// o excesso não conta.
+fn devolver_por_saida(conn: &Connection, f: &Fill, agora: &str) -> Res<()> {
+    let amb = texto::ambiente(f.ambiente);
+    let merc = texto::mercado(f.mercado);
+    let simbolo = f.simbolo.to_string();
+    let entrada: Option<bool> = conn
+        .query_row(
+            "SELECT entrada FROM intencoes
+             WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND mercado = ?4 AND simbolo = ?5
+               AND tipo_id_externo = ?6 AND id_externo = ?7",
+            params![
+                f.venue,
+                amb,
+                f.conta,
+                merc,
+                simbolo,
+                TIPO_CLIENT_ORDER_ID,
+                f.client_order_id.como_str()
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if entrada != Some(false) {
+        return Ok(());
+    }
+    // A saída fecha posições abertas pelo lado contrário: venda fecha compra, compra fecha venda.
+    let lado_da_entrada = match f.lado {
+        LadoOrdem::Compra => LadoOrdem::Venda,
+        LadoOrdem::Venda => LadoOrdem::Compra,
+    };
+    let mut st = conn.prepare(
+        "SELECT r.id, r.valor, r.convertido, r.devolvido, i.qtd
+         FROM reservas r JOIN intencoes i ON i.id = r.intencao_id
+         WHERE i.venue = ?1 AND i.ambiente = ?2 AND i.conta = ?3 AND i.mercado = ?4
+           AND i.simbolo = ?5 AND i.entrada = 1 AND i.lado = ?6
+           AND r.estado IN ('ATIVA', 'CONVERTIDA')
+         ORDER BY r.id",
+    )?;
+    let linhas = st.query_map(
+        params![
+            f.venue,
+            amb,
+            f.conta,
+            merc,
+            simbolo,
+            texto::lado(lado_da_entrada)
+        ],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        },
+    )?;
+    let mut abertas = Vec::new();
+    for l in linhas {
+        let (id, valor, convertido, devolvido, qtd) = l?;
+        abertas.push((
+            id,
+            texto::ler_decimal(&valor)?,
+            texto::ler_decimal(&convertido)?,
+            texto::ler_decimal(&devolvido)?,
+            texto::ler_decimal(&qtd)?,
+        ));
+    }
+    let mut a_fechar = f.qtd;
+    for (id, valor, convertido, devolvido, qtd) in abertas {
+        if a_fechar <= Decimal::ZERO {
+            break;
+        }
+        let aberto = convertido - devolvido;
+        if aberto <= Decimal::ZERO || valor <= Decimal::ZERO || qtd <= Decimal::ZERO {
+            continue;
+        }
+        // quantidade ainda aberta desta entrada: aberto / (valor / qtd)
+        let unidades = aberto
+            .checked_mul(qtd)
+            .and_then(|x| x.checked_div(valor))
+            .ok_or_else(estouro)?;
+        let (volta, fechadas) = if a_fechar >= unidades {
+            (aberto, unidades)
+        } else {
+            let v = valor
+                .checked_mul(a_fechar)
+                .and_then(|x| x.checked_div(qtd))
+                .ok_or_else(estouro)?;
+            (v.min(aberto), a_fechar)
+        };
+        conn.execute(
+            "UPDATE reservas SET devolvido = ?1, atualizada_em = ?2 WHERE id = ?3",
+            params![(devolvido + volta).to_string(), agora, id],
+        )?;
+        a_fechar -= fechadas;
     }
     Ok(())
 }

@@ -462,11 +462,12 @@ fn parcial_e_expirada_achada_converte_e_libera_o_resto() {
         reserva(&b, &did()),
         (d("300"), d("200"), "CONVERTIDA".to_owned())
     );
+    // P7: os 200 da posição aberta seguem comprometidos até a saída
     assert_eq!(
         b.exposicao_reservada("binance", Ambiente::Demo, "principal", "USDT")
             .unwrap()
             .reservado,
-        Decimal::ZERO
+        d("200")
     );
 }
 

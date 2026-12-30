@@ -346,7 +346,8 @@ fn queda_antes_do_envio_preserva_a_reserva_e_a_retomada_envia_uma_vez() {
         (res.convertido, res.estado.as_str()),
         (d("500"), "CONVERTIDA")
     );
-    assert_eq!(exposicao(&b).reservado, Decimal::ZERO);
+    // P7: a posição aberta segue comprometendo os 500
+    assert_eq!(exposicao(&b).reservado, d("500"));
     // de novo: nada mais é enviado
     emitir(
         &mut b,
@@ -399,4 +400,86 @@ fn queda_em_envio_sem_ordem_preserva_a_reserva_ate_o_operador() {
     assert_eq!((res.liberado, res.estado.as_str()), (d("500"), "LIBERADA"));
     assert_eq!(exposicao(&b).reservado, Decimal::ZERO);
     assert_eq!(f.chamadas(Metodo::CriarOrdem), 0);
+}
+
+// --- R5.D4: orçamento conta posição aberta; base do dia gravada ------------------------------
+
+#[test]
+fn orcamento_conta_a_posicao_ate_a_saida_de_ponta_a_ponta() {
+    // SPEC-002 P7: com orçamento 100, a entrada de 60 preenchida não abre espaço para outra.
+    let mut b = Banco::em_memoria().unwrap();
+    let f = falsa();
+    let entrada = pedido_emissao(decisao(10), "0.01", "60");
+    assert!(matches!(
+        emitir(&mut b, &f, "binance", &entrada, t(0)).unwrap(),
+        ResultadoEmissao::Aceita {
+            estado: EstadoOrdem::Preenchida,
+            ..
+        }
+    ));
+    assert_eq!(exposicao(&b).reservado, d("60"));
+    assert!(matches!(
+        entrada_avaliada(&mut b, &decisao(11), "60", "100"),
+        Err(Recusa::OrcamentoInsuficiente { reservado, .. }) if reservado == d("60")
+    ));
+    // a saída do robô, preenchida, devolve o convertido
+    let mut dec = decisao(12);
+    dec.lado = LadoOrdem::Venda;
+    dec.finalidade = Finalidade::Saida;
+    let saida = PedidoEmissao {
+        reserva: None,
+        ..pedido_emissao(dec, "0.01", "1")
+    };
+    assert!(matches!(
+        emitir(&mut b, &f, "binance", &saida, t(10)).unwrap(),
+        ResultadoEmissao::Aceita {
+            estado: EstadoOrdem::Preenchida,
+            ..
+        }
+    ));
+    assert_eq!(exposicao(&b).reservado, Decimal::ZERO);
+    assert_eq!(entrada_avaliada(&mut b, &decisao(11), "60", "100"), Ok(()));
+}
+
+#[test]
+fn perda_de_6_pct_continua_bloqueada_depois_do_reinicio_e_a_virada_libera() {
+    // SPEC-002 P8. Base 1000 no dia; capital cai para 940 (−6 %, limite 5 %).
+    let p = Pasta::nova();
+    let pol = politica("1000");
+    let tentar = |b: &mut Banco, quando: DateTime<Utc>, capital: &str| {
+        let base = b
+            .base_do_dia("binance", Ambiente::Demo, "principal", quando, d(capital))
+            .unwrap();
+        let sit = SituacaoVenue {
+            capital: d(capital),
+            dia: DiaRisco {
+                dia: base.dia,
+                capital_inicio: base.capital_inicio,
+            },
+            ..situacao(&exposicao(b))
+        };
+        let mut pedido = pedido_risco("10");
+        pedido.agora = quando;
+        avaliar(&pol, &sit, &pedido)
+    };
+    {
+        let mut b = Banco::abrir(&p.banco()).unwrap();
+        assert!(
+            tentar(&mut b, t(0), "1000").is_ok(),
+            "primeiro ciclo grava a base"
+        );
+        assert!(matches!(
+            tentar(&mut b, t(60), "940"),
+            Err(Recusa::PerdaDiaria { inicio, .. }) if inicio == d("1000")
+        ));
+    }
+    // reinício no mesmo dia: a base não vira 940
+    let mut b = Banco::abrir(&p.banco()).unwrap();
+    assert!(matches!(
+        tentar(&mut b, t(120), "940"),
+        Err(Recusa::PerdaDiaria { inicio, .. }) if inicio == d("1000")
+    ));
+    // virada do dia UTC (31/12 00:00): nova base 940, entrada liberada
+    let amanha = Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap();
+    assert_eq!(tentar(&mut b, amanha, "940").map(|_| ()), Ok(()));
 }

@@ -211,8 +211,44 @@ CREATE TRIGGER reservas_nao_apaga BEFORE DELETE ON reservas
 BEGIN SELECT RAISE(ABORT, 'reservas não são apagadas'); END;
 ";
 
+/// R5.D4 (SPEC-002 P7 e P8):
+/// - `intencoes.entrada`: 1 para entradas (gravadas por `inserir_entrada*`), 0 para saídas e
+///   stops; imutável. Nas intenções gravadas antes, entrada = tem reserva (o emissor só
+///   reservava entradas).
+/// - `reservas.devolvido`: parte do convertido que voltou ao orçamento com fills de saída. Muda
+///   também depois de encerrada a reserva; o resto continua imutável.
+/// - `dias_risco`: base da perda diária por venue, ambiente, conta e dia UTC; só inserções.
+const V4: &str = "
+ALTER TABLE intencoes ADD COLUMN entrada INTEGER NOT NULL DEFAULT 0 CHECK (entrada IN (0, 1));
+UPDATE intencoes SET entrada = 1 WHERE id IN (SELECT intencao_id FROM reservas);
+CREATE TRIGGER intencoes_entrada_imutavel BEFORE UPDATE OF entrada ON intencoes
+BEGIN SELECT RAISE(ABORT, 'campos da intenção são imutáveis'); END;
+
+ALTER TABLE reservas ADD COLUMN devolvido TEXT NOT NULL DEFAULT '0';
+DROP TRIGGER reservas_encerradas_imutaveis;
+CREATE TRIGGER reservas_encerradas_imutaveis BEFORE UPDATE ON reservas
+WHEN OLD.estado <> 'ATIVA'
+     AND (NEW.estado IS NOT OLD.estado OR NEW.liberado IS NOT OLD.liberado
+          OR NEW.convertido IS NOT OLD.convertido)
+BEGIN SELECT RAISE(ABORT, 'reserva encerrada não muda (só a devolução)'); END;
+
+CREATE TABLE dias_risco (
+    venue          TEXT NOT NULL,
+    ambiente       TEXT NOT NULL CHECK (ambiente IN ('demo','producao')),
+    conta          TEXT NOT NULL,
+    dia            TEXT NOT NULL,
+    capital_inicio TEXT NOT NULL,
+    gravado_em     TEXT NOT NULL,
+    PRIMARY KEY (venue, ambiente, conta, dia)
+);
+CREATE TRIGGER dias_risco_imutaveis BEFORE UPDATE ON dias_risco
+BEGIN SELECT RAISE(ABORT, 'base do dia é imutável'); END;
+CREATE TRIGGER dias_risco_nao_apaga BEFORE DELETE ON dias_risco
+BEGIN SELECT RAISE(ABORT, 'base do dia não é apagada'); END;
+";
+
 /// Migrações em ordem; versões começam em 1 e crescem de 1 em 1.
-pub(crate) const MIGRACOES: &[(i64, &str)] = &[(1, V1), (2, V2), (3, V3)];
+pub(crate) const MIGRACOES: &[(i64, &str)] = &[(1, V1), (2, V2), (3, V3), (4, V4)];
 
 pub(crate) fn ultima_versao() -> i64 {
     MIGRACOES.last().map_or(0, |(v, _)| *v)
