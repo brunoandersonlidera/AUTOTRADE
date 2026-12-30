@@ -20,6 +20,13 @@
 //! - endereço por ambiente ([`ClienteBinance::para_ambiente`], seção `[binance]` da config),
 //!   demo por padrão.
 //!
+//! R6.D3 (interface `Exchange`, em `adaptador.rs`):
+//! - `criar_ordem` confere status, tipo `MARKET`, filtros desconhecidos, lote
+//!   (`LOT_SIZE` ∩ `MARKET_LOT_SIZE`) e nocional pelo `avgPrice` antes de enviar; nada é
+//!   arredondado no envio ([`autotrade_exchange::RegrasSimbolo::quantizar_qtd`] é do motor);
+//! - ordens abertas, negócios (`myTrades`, com o `clientOrderId` de cada ordem), saldos,
+//!   candles e regras do par.
+//!
 //! Documentação oficial conferida em **30/12/2026** (developers.binance.com, Spot API:
 //! market-data-endpoints, general-endpoints, filters, general-api-information,
 //! trading-endpoints, account-endpoints, enums, errors e demo-mode; as páginas de filtros,
@@ -27,6 +34,7 @@
 //!
 //! Testes só com `wiremock` e respostas sintéticas. Nenhum teste chama a Binance.
 
+mod adaptador;
 mod assinatura;
 mod http;
 mod info;
@@ -35,6 +43,7 @@ mod ordens;
 mod pares;
 mod tempo;
 
+pub use adaptador::VALIDADE_INFO;
 pub use assinatura::assinar;
 pub use http::{ClienteBinance, ErroBinance};
 pub use info::{Catalogo, FiltroLote, FiltroNocional, FiltroPreco, FiltrosSimbolo, InfoSimbolo};

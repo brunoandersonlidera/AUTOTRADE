@@ -119,6 +119,93 @@ pub struct RegrasSimbolo {
     pub nocional_minimo: Decimal,
 }
 
+/// Quantidade que não passa nas regras do símbolo.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ErroQuantizacao {
+    #[error("quantidade {0} não é positiva")]
+    NaoPositiva(Decimal),
+    #[error("quantidade {qtd} abaixo do mínimo {minimo}")]
+    AbaixoDoMinimo { qtd: Decimal, minimo: Decimal },
+    #[error("quantidade {qtd} acima do máximo {maximo}")]
+    AcimaDoMaximo { qtd: Decimal, maximo: Decimal },
+    #[error("quantidade {qtd} fora do passo {passo} (a mais próxima abaixo é {abaixo})")]
+    ForaDoPasso {
+        qtd: Decimal,
+        passo: Decimal,
+        abaixo: Decimal,
+    },
+    #[error("valor {nocional} abaixo do mínimo {minimo}")]
+    NocionalAbaixoDoMinimo { nocional: Decimal, minimo: Decimal },
+}
+
+impl RegrasSimbolo {
+    /// A maior quantidade **≤ `qtd`** que passa nas regras: arredonda para baixo no passo e
+    /// nunca aumenta a exposição. Acima do máximo não corta: recusa (um tamanho maior que o
+    /// máximo da corretora é erro de cálculo de quem pediu). Passo, mínimo ou máximo zero
+    /// desligam a regra, como na Binance. Confere o resultado de novo antes de devolver.
+    pub fn quantizar_qtd(&self, qtd: Decimal) -> Result<Decimal, ErroQuantizacao> {
+        if qtd <= Decimal::ZERO {
+            return Err(ErroQuantizacao::NaoPositiva(qtd));
+        }
+        let q = self.abaixo_no_passo(qtd);
+        if q.is_zero() {
+            return Err(ErroQuantizacao::AbaixoDoMinimo {
+                qtd: q,
+                minimo: self.qtd_minima.max(self.passo_qtd),
+            });
+        }
+        self.conferir_qtd(q)?;
+        Ok(q)
+    }
+
+    fn abaixo_no_passo(&self, qtd: Decimal) -> Decimal {
+        if self.passo_qtd > Decimal::ZERO {
+            ((qtd / self.passo_qtd).floor() * self.passo_qtd).normalize()
+        } else {
+            qtd.normalize()
+        }
+    }
+
+    /// A quantidade já está nas regras (passo, mínimo e máximo), sem ajuste.
+    pub fn conferir_qtd(&self, qtd: Decimal) -> Result<(), ErroQuantizacao> {
+        if qtd <= Decimal::ZERO {
+            return Err(ErroQuantizacao::NaoPositiva(qtd));
+        }
+        if self.passo_qtd > Decimal::ZERO && !(qtd % self.passo_qtd).is_zero() {
+            return Err(ErroQuantizacao::ForaDoPasso {
+                qtd,
+                passo: self.passo_qtd,
+                abaixo: self.abaixo_no_passo(qtd),
+            });
+        }
+        if qtd < self.qtd_minima {
+            return Err(ErroQuantizacao::AbaixoDoMinimo {
+                qtd,
+                minimo: self.qtd_minima,
+            });
+        }
+        if self.qtd_maxima > Decimal::ZERO && qtd > self.qtd_maxima {
+            return Err(ErroQuantizacao::AcimaDoMaximo {
+                qtd,
+                maximo: self.qtd_maxima,
+            });
+        }
+        Ok(())
+    }
+
+    /// `qtd × preço` alcança o mínimo nocional (zero desliga).
+    pub fn conferir_nocional(&self, qtd: Decimal, preco: Decimal) -> Result<(), ErroQuantizacao> {
+        let nocional = qtd * preco;
+        if nocional < self.nocional_minimo {
+            return Err(ErroQuantizacao::NocionalAbaixoDoMinimo {
+                nocional,
+                minimo: self.nocional_minimo,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Erro ao criar ou cancelar ordem. Nenhuma variante autoriza reenvio automático.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ErroEnvio {
@@ -144,4 +231,135 @@ pub enum ErroConsulta {
     CursorInvalido(String),
     #[error("símbolo sem dados: {0}")]
     SimboloDesconhecido(Simbolo),
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    fn regras(min: &str, max: &str, passo: &str, nocional: &str) -> RegrasSimbolo {
+        RegrasSimbolo {
+            simbolo: Simbolo::novo("BTC", "USDT").unwrap(),
+            qtd_minima: d(min),
+            qtd_maxima: d(max),
+            passo_qtd: d(passo),
+            passo_preco: d("0.01"),
+            nocional_minimo: d(nocional),
+        }
+    }
+
+    #[test]
+    fn quantizar_arredonda_para_baixo_no_passo() {
+        let r = regras("0.00001", "9000", "0.00001", "5");
+        assert_eq!(r.quantizar_qtd(d("0.0012345")).unwrap(), d("0.00123"));
+        assert_eq!(r.quantizar_qtd(d("0.00123999")).unwrap(), d("0.00123"));
+        assert_eq!(r.quantizar_qtd(d("0.00123")).unwrap(), d("0.00123"));
+        assert_eq!(r.quantizar_qtd(d("9000")).unwrap(), d("9000"));
+        // Nunca aumenta.
+        for q in ["0.0000199", "1.234567891", "12.3", "0.00001"] {
+            let x = r.quantizar_qtd(d(q)).unwrap();
+            assert!(x <= d(q), "{q} → {x}");
+            assert!(d(q) - x < r.passo_qtd);
+        }
+        // Passo 1 e 0.1.
+        assert_eq!(
+            regras("1", "100", "1", "0")
+                .quantizar_qtd(d("7.9"))
+                .unwrap(),
+            d("7")
+        );
+        assert_eq!(
+            regras("0.1", "100", "0.1", "0")
+                .quantizar_qtd(d("0.19"))
+                .unwrap(),
+            d("0.1")
+        );
+    }
+
+    #[test]
+    fn quantizar_recusa_abaixo_do_minimo_acima_do_maximo_e_nao_positiva() {
+        let r = regras("0.001", "10", "0.001", "0");
+        assert_eq!(
+            r.quantizar_qtd(d("0.0009")),
+            Err(ErroQuantizacao::AbaixoDoMinimo {
+                qtd: d("0"),
+                minimo: d("0.001")
+            })
+        );
+        assert_eq!(
+            r.quantizar_qtd(d("10.5")),
+            Err(ErroQuantizacao::AcimaDoMaximo {
+                qtd: d("10.5"),
+                maximo: d("10")
+            })
+        );
+        assert_eq!(
+            r.quantizar_qtd(d("0")),
+            Err(ErroQuantizacao::NaoPositiva(d("0")))
+        );
+        assert!(r.quantizar_qtd(d("-1")).is_err());
+        // Mínimo maior que o passo: 0.0015 vira 0.001 (passa); 0.0025 com mínimo 0.003 não.
+        let r = regras("0.003", "10", "0.001", "0");
+        assert_eq!(
+            r.quantizar_qtd(d("0.0025")),
+            Err(ErroQuantizacao::AbaixoDoMinimo {
+                qtd: d("0.002"),
+                minimo: d("0.003")
+            })
+        );
+    }
+
+    #[test]
+    fn zero_desliga_passo_e_maximo() {
+        let r = regras("0", "0", "0", "0");
+        assert_eq!(r.quantizar_qtd(d("123.456789")).unwrap(), d("123.456789"));
+        assert_eq!(r.conferir_qtd(d("99999999")), Ok(()));
+    }
+
+    #[test]
+    fn conferir_qtd_nao_ajusta() {
+        let r = regras("0.00001", "9000", "0.00001", "5");
+        assert_eq!(r.conferir_qtd(d("0.00123")), Ok(()));
+        assert_eq!(
+            r.conferir_qtd(d("0.0012345")),
+            Err(ErroQuantizacao::ForaDoPasso {
+                qtd: d("0.0012345"),
+                passo: d("0.00001"),
+                abaixo: d("0.00123")
+            })
+        );
+        assert!(matches!(
+            r.conferir_qtd(d("0.000001")),
+            Err(ErroQuantizacao::ForaDoPasso { .. })
+        ));
+        assert!(matches!(
+            r.conferir_qtd(d("9000.00001")),
+            Err(ErroQuantizacao::AcimaDoMaximo { .. })
+        ));
+        assert!(matches!(
+            regras("0.01", "1", "0.001", "0").conferir_qtd(d("0.009")),
+            Err(ErroQuantizacao::AbaixoDoMinimo { .. })
+        ));
+    }
+
+    #[test]
+    fn nocional_minimo() {
+        let r = regras("0.00001", "9000", "0.00001", "5");
+        assert_eq!(r.conferir_nocional(d("0.0001"), d("50000")), Ok(()));
+        assert_eq!(
+            r.conferir_nocional(d("0.0001"), d("49999.99")),
+            Err(ErroQuantizacao::NocionalAbaixoDoMinimo {
+                nocional: d("4.999999"),
+                minimo: d("5")
+            })
+        );
+        assert_eq!(
+            regras("0", "0", "0", "0").conferir_nocional(d("0.0001"), d("1")),
+            Ok(())
+        );
+    }
 }

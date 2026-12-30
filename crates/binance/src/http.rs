@@ -25,11 +25,12 @@
 //! Nenhuma camada repete um envio (CLAUDE.md, regra 5). Mensagens de erro nunca trazem a URL
 //! (`without_url`), a query assinada, a assinatura ou a chave.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use autotrade_dominio::config::ConfigBinance;
-use autotrade_dominio::{Ambiente, Credenciais, DateTime, Utc};
+use autotrade_dominio::{Ambiente, ClientOrderId, Credenciais, DateTime, Utc};
 use autotrade_exchange::{ErroConsulta, ErroEnvio};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderValue, RETRY_AFTER};
@@ -37,6 +38,7 @@ use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 
 use crate::assinatura::{assinar, query};
+use crate::info::InfoSimbolo;
 
 /// Espera usada quando um 429/418 vem sem `Retry-After` legível.
 const ESPERA_PADRAO: Duration = Duration::from_secs(60);
@@ -88,6 +90,10 @@ struct Estado {
     deslocamento_ms: Option<i64>,
     /// Suspensão por 429/418: status e fim da espera.
     suspenso: Option<(u16, DateTime<Utc>)>,
+    /// `exchangeInfo` por nome do par, com o instante da leitura.
+    info: HashMap<String, (InfoSimbolo, DateTime<Utc>)>,
+    /// `clientOrderId` por (par, `orderId`): o `myTrades` não traz o `clientOrderId`.
+    ids: HashMap<(String, i64), ClientOrderId>,
 }
 
 /// Cliente da API Spot.
@@ -212,6 +218,10 @@ impl ClienteBinance {
         &self.conta
     }
 
+    pub fn tem_credenciais(&self) -> bool {
+        self.credenciais.is_some()
+    }
+
     pub fn recv_window_ms(&self) -> u32 {
         self.recv_window_ms
     }
@@ -231,6 +241,37 @@ impl ClienteBinance {
 
     pub(crate) fn guardar_deslocamento(&self, ms: i64) {
         self.estado().deslocamento_ms = Some(ms);
+    }
+
+    /// `exchangeInfo` do par lido há menos de `validade`.
+    pub(crate) fn info_em_cache(
+        &self,
+        nome: &str,
+        validade: chrono::Duration,
+    ) -> Option<InfoSimbolo> {
+        let agora = self.agora();
+        self.estado()
+            .info
+            .get(nome)
+            .filter(|(_, lido)| agora - *lido < validade && *lido <= agora)
+            .map(|(i, _)| i.clone())
+    }
+
+    pub(crate) fn guardar_info(&self, info: &InfoSimbolo) {
+        let agora = self.agora();
+        self.estado()
+            .info
+            .insert(info.nome.clone(), (info.clone(), agora));
+    }
+
+    pub(crate) fn id_em_cache(&self, nome: &str, order_id: i64) -> Option<ClientOrderId> {
+        self.estado().ids.get(&(nome.to_owned(), order_id)).cloned()
+    }
+
+    pub(crate) fn guardar_id(&self, nome: &str, order_id: i64, cid: &ClientOrderId) {
+        self.estado()
+            .ids
+            .insert((nome.to_owned(), order_id), cid.clone());
     }
 
     /// Fim da suspensão por 429/418, se ainda valer.

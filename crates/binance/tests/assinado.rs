@@ -13,7 +13,7 @@ use autotrade_dominio::{
     Ambiente, ClientOrderId, Credenciais, DateTime, Decimal, LadoOrdem, Mercado, Segredo, Simbolo,
     TipoOrdem,
 };
-use autotrade_exchange::{ErroConsulta, ErroEnvio, EstadoRemoto, PedidoOrdem};
+use autotrade_exchange::{ErroConsulta, ErroEnvio, EstadoRemoto, Exchange, PedidoOrdem};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use wiremock::matchers::{method, path};
@@ -46,11 +46,15 @@ impl Cenario {
             .build()
             .unwrap();
         let servidor = rt.block_on(MockServer::start());
-        Cenario {
+        let c = Cenario {
             rt,
             servidor,
             agora: Arc::new(AtomicI64::new(T0 - 2500)),
-        }
+        };
+        // Regras do par para o `criar_ordem` da interface (R6.D3): lote de 0.00001, sem
+        // filtro nocional a mercado (nenhum `avgPrice`).
+        c.responder("GET", "/api/v3/exchangeInfo", ok(info_btc()));
+        c
     }
 
     fn responder_tempo(&self, server_time: i64) {
@@ -162,6 +166,19 @@ fn full() -> Value {
              "commissionAsset": "BTC", "tradeId": 502}
         ]
     })
+}
+
+fn info_btc() -> Value {
+    json!({"symbols": [{
+        "symbol": "BTCUSDT", "status": "TRADING", "baseAsset": "BTC", "quoteAsset": "USDT",
+        "isSpotTradingAllowed": true, "orderTypes": ["LIMIT", "MARKET"],
+        "filters": [
+            {"filterType": "PRICE_FILTER", "minPrice": "0.01", "maxPrice": "1000000", "tickSize": "0.01"},
+            {"filterType": "LOT_SIZE", "minQty": "0.00001", "maxQty": "9000", "stepSize": "0.00001"},
+            {"filterType": "NOTIONAL", "minNotional": "5", "applyMinToMarket": false,
+             "maxNotional": "9000000", "applyMaxToMarket": false, "avgPriceMins": 5}
+        ]
+    }]})
 }
 
 fn ok(v: Value) -> ResponseTemplate {
@@ -549,6 +566,7 @@ fn timeout_e_queda_da_conexao_sao_resultado_desconhecido() {
     let c = Cenario::novo();
     let cli = c.cliente();
     cli.sincronizar_relogio().unwrap();
+    cli.info_vigente(&btc()).unwrap();
     let Cenario { rt, servidor, .. } = c;
     rt.block_on(async move { drop(servidor) });
     let e = cli.criar_ordem(&pedido()).unwrap_err();
@@ -745,7 +763,7 @@ fn resposta_429_atrasada_nao_encurta_o_bloqueio_de_outro_pedido() {
     );
     c.responder(
         "GET",
-        "/api/v3/exchangeInfo",
+        "/api/v3/avgPrice",
         erro(418, -1003, "IP banned").insert_header("Retry-After", "300"),
     );
     let cli = c.cliente();
@@ -753,7 +771,7 @@ fn resposta_429_atrasada_nao_encurta_o_bloqueio_de_outro_pedido() {
     let fio_lento =
         std::thread::spawn(move || lento.candles(&btc(), Timeframe::novo("1h").unwrap(), 1));
     std::thread::sleep(Duration::from_millis(300));
-    let e = cli.info_simbolos().unwrap_err();
+    let e = cli.preco_medio(&btc()).unwrap_err();
     assert!(
         matches!(e, ErroBinance::LimiteTaxa { status: 418, .. }),
         "{e:?}"

@@ -526,23 +526,25 @@ fn catalogo_le_os_filtros_em_decimal() {
 }
 
 #[test]
-fn regras_vem_de_lot_size_price_filter_e_do_maior_nocional() {
+fn regras_sao_as_de_ordem_a_mercado() {
     let cat = catalogo();
+    // LOT_SIZE 0.00001..9000 passo 0.00001 com MARKET_LOT_SIZE 0..120.5 passo 0: vale o
+    // menor máximo; o passo zero do MARKET_LOT_SIZE não desliga o do LOT_SIZE.
     assert_eq!(
         achar(&cat, "BTCUSDT").regras().unwrap(),
         RegrasSimbolo {
             simbolo: btc(),
             qtd_minima: d("0.00001"),
-            qtd_maxima: d("9000"),
+            qtd_maxima: d("120.5"),
             passo_qtd: d("0.00001"),
             passo_preco: d("0.01"),
             nocional_minimo: d("5"),
         }
     );
-    // NOTIONAL 0.0001 e MIN_NOTIONAL 0.0002: vale o maior.
+    // NOTIONAL 0.0001 vale a mercado; MIN_NOTIONAL 0.0002 tem applyToMarket = false.
     assert_eq!(
         achar(&cat, "ETHBTC").regras().unwrap().nocional_minimo,
-        d("0.0002")
+        d("0.0001")
     );
     // Sem filtro nocional: zero.
     assert_eq!(
@@ -554,6 +556,148 @@ fn regras_vem_de_lot_size_price_filter_e_do_maior_nocional() {
         achar(&cat, "USDCUSDT").regras(),
         Err(ErroBinance::RespostaInvalida(m)) if m.contains("LOT_SIZE")
     ));
+}
+
+fn regras_de(filtros: Value) -> Result<RegrasSimbolo, ErroBinance> {
+    info_com_filtros(filtros).unwrap().simbolos[0].regras()
+}
+
+fn preco() -> Value {
+    json!({"filterType": "PRICE_FILTER", "minPrice": "0", "maxPrice": "0", "tickSize": "0.01"})
+}
+
+fn lote(tipo: &str, min: &str, max: &str, passo: &str) -> Value {
+    json!({"filterType": tipo, "minQty": min, "maxQty": max, "stepSize": passo})
+}
+
+fn nocional(min: &str, vale: bool, max: &str, max_vale: bool) -> Value {
+    json!({"filterType": "NOTIONAL", "minNotional": min, "applyMinToMarket": vale,
+           "maxNotional": max, "applyMaxToMarket": max_vale, "avgPriceMins": 5})
+}
+
+fn min_nocional(min: &str, vale: bool) -> Value {
+    json!({"filterType": "MIN_NOTIONAL", "minNotional": min, "applyToMarket": vale,
+           "avgPriceMins": 5})
+}
+
+#[test]
+fn lote_de_mercado_combina_com_lot_size() {
+    // Maior mínimo, menor máximo, passo mais grosso.
+    let r = regras_de(json!([
+        preco(),
+        lote("LOT_SIZE", "0.001", "100", "0.001"),
+        lote("MARKET_LOT_SIZE", "0.01", "50", "0.01")
+    ]))
+    .unwrap();
+    assert_eq!(
+        (r.qtd_minima, r.qtd_maxima, r.passo_qtd),
+        (d("0.01"), d("50"), d("0.01"))
+    );
+    let r = regras_de(json!([
+        preco(),
+        lote("LOT_SIZE", "0.01", "50", "0.01"),
+        lote("MARKET_LOT_SIZE", "0.001", "100", "0.001")
+    ]))
+    .unwrap();
+    assert_eq!(
+        (r.qtd_minima, r.qtd_maxima, r.passo_qtd),
+        (d("0.01"), d("50"), d("0.01"))
+    );
+    // Máximo zero de um lado não limita.
+    let r = regras_de(json!([
+        preco(),
+        lote("LOT_SIZE", "0.01", "0", "0"),
+        lote("MARKET_LOT_SIZE", "0", "70", "0.1")
+    ]))
+    .unwrap();
+    assert_eq!(
+        (r.qtd_minima, r.qtd_maxima, r.passo_qtd),
+        (d("0.01"), d("70"), d("0.1"))
+    );
+    // Sem MARKET_LOT_SIZE, vale o LOT_SIZE.
+    let r = regras_de(json!([preco(), lote("LOT_SIZE", "1", "10", "1")])).unwrap();
+    assert_eq!(
+        (r.qtd_minima, r.qtd_maxima, r.passo_qtd),
+        (d("1"), d("10"), d("1"))
+    );
+    // Passos que não se dividem: recusa.
+    let e = regras_de(json!([
+        preco(),
+        lote("LOT_SIZE", "0", "0", "0.03"),
+        lote("MARKET_LOT_SIZE", "0", "0", "0.02")
+    ]))
+    .unwrap_err();
+    assert!(
+        matches!(&e, ErroBinance::RespostaInvalida(m) if m.contains("incompatíveis")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn nocional_minimo_so_o_que_vale_a_mercado() {
+    let nm = |f: Vec<Value>| {
+        let mut v = vec![preco(), lote("LOT_SIZE", "0", "0", "0.01")];
+        v.extend(f);
+        regras_de(Value::Array(v)).unwrap().nocional_minimo
+    };
+    assert_eq!(nm(vec![nocional("5", true, "0", false)]), d("5"));
+    assert_eq!(nm(vec![nocional("5", false, "0", false)]), d("0"));
+    assert_eq!(nm(vec![min_nocional("7", true)]), d("7"));
+    assert_eq!(nm(vec![min_nocional("7", false)]), d("0"));
+    // Os dois valem: o maior, dos dois lados.
+    assert_eq!(
+        nm(vec![
+            nocional("5", true, "0", false),
+            min_nocional("7", true)
+        ]),
+        d("7")
+    );
+    assert_eq!(
+        nm(vec![
+            nocional("9", true, "0", false),
+            min_nocional("7", true)
+        ]),
+        d("9")
+    );
+}
+
+#[test]
+fn bloqueio_a_mercado_e_nocional_maximo() {
+    let cat = catalogo();
+    assert_eq!(achar(&cat, "BTCUSDT").bloqueio_a_mercado(), None);
+    for (nome, trecho) in [
+        ("ETHBTC", "NOVO_FILTRO"),
+        ("LUNAUSDT", "BREAK"),
+        ("MARGUSDT", "spot"),
+    ] {
+        let m = achar(&cat, nome).bloqueio_a_mercado().unwrap();
+        assert!(m.contains(trecho), "{nome}: {m}");
+    }
+    // Sem MARKET nos tipos.
+    let c = Cenario::novo();
+    let corpo = json!({"symbols": [{
+        "symbol": "BTCUSDT", "status": "TRADING", "baseAsset": "BTC", "quoteAsset": "USDT",
+        "isSpotTradingAllowed": true, "orderTypes": ["LIMIT"], "filters": []
+    }]});
+    c.responder(
+        "/api/v3/exchangeInfo",
+        ResponseTemplate::new(200).set_body_json(corpo),
+    );
+    let i = c.cliente(T0).info_simbolos().unwrap();
+    assert!(
+        i.simbolos[0]
+            .bloqueio_a_mercado()
+            .unwrap()
+            .contains("MARKET")
+    );
+
+    // Máximo nocional só com applyMaxToMarket e diferente de zero.
+    let mx =
+        |f: Value| info_com_filtros(json!([f])).unwrap().simbolos[0].nocional_maximo_a_mercado();
+    assert_eq!(mx(nocional("5", true, "1000", true)), Some(d("1000")));
+    assert_eq!(mx(nocional("5", true, "1000", false)), None);
+    assert_eq!(mx(nocional("5", true, "0", true)), None);
+    assert_eq!(achar(&cat, "BTCUSDT").nocional_maximo_a_mercado(), None);
 }
 
 fn info_com_filtros(filtros: Value) -> Result<autotrade_binance::Catalogo, ErroBinance> {

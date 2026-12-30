@@ -203,12 +203,16 @@ name = "autotrade-motor"
 version = "0.1.0"
 dependencies = [
  "autotrade-armazenamento",
+ "autotrade-binance",
  "autotrade-dominio",
  "autotrade-exchange",
  "autotrade-risco",
  "chrono",
+ "serde_json",
  "sha2",
  "thiserror",
+ "tokio",
+ "wiremock",
 ]
 
 [[package]]

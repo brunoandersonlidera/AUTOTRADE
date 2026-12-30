@@ -78,32 +78,107 @@ impl InfoSimbolo {
         self.status == "TRADING" && self.spot_permitido
     }
 
-    /// As regras no formato da interface `Exchange`: lote de `LOT_SIZE`, passo de preço de
-    /// `PRICE_FILTER` e o maior mínimo nocional entre `NOTIONAL` e `MIN_NOTIONAL` (0 se não
-    /// houver nenhum). Sem `LOT_SIZE` ou sem `PRICE_FILTER`, recusa: não há como validar.
-    /// A quantização completa (inclusive `MARKET_LOT_SIZE`) é da R6.D3.
+    /// As regras de uma ordem **a mercado** (o único tipo enviado no spot), no formato da
+    /// interface `Exchange` (R6.D3; página "Filters" conferida em 30/12/2026):
+    /// - lote: `LOT_SIZE` e, se houver, `MARKET_LOT_SIZE` ("the quantity rules for MARKET
+    ///   orders") ao mesmo tempo: o maior mínimo, o menor máximo e o passo mais grosso (zero
+    ///   desliga a regra). Passos em que um não é múltiplo do outro: recusa;
+    /// - passo de preço de `PRICE_FILTER`;
+    /// - mínimo nocional: o maior entre `NOTIONAL` com `applyMinToMarket` e `MIN_NOTIONAL` com
+    ///   `applyToMarket` (0 se nenhum vale para ordem a mercado).
+    ///
+    /// Sem `LOT_SIZE` ou sem `PRICE_FILTER`, recusa: não há como validar.
     pub fn regras(&self) -> Result<RegrasSimbolo, ErroBinance> {
-        let lote =
-            self.filtros.lote.as_ref().ok_or_else(|| {
-                ErroBinance::RespostaInvalida(format!("{} sem LOT_SIZE", self.nome))
-            })?;
-        let preco = self.filtros.preco.as_ref().ok_or_else(|| {
-            ErroBinance::RespostaInvalida(format!("{} sem PRICE_FILTER", self.nome))
-        })?;
-        let nocional_minimo = [&self.filtros.nocional, &self.filtros.min_nocional]
-            .into_iter()
-            .flatten()
-            .map(|n| n.minimo)
-            .max()
-            .unwrap_or(Decimal::ZERO);
+        let invalida = |m: &str| ErroBinance::RespostaInvalida(format!("{} {m}", self.nome));
+        let lote = self
+            .filtros
+            .lote
+            .as_ref()
+            .ok_or_else(|| invalida("sem LOT_SIZE"))?;
+        let preco = self
+            .filtros
+            .preco
+            .as_ref()
+            .ok_or_else(|| invalida("sem PRICE_FILTER"))?;
+        let (mut minimo, mut maximo, mut passo) = (lote.minimo, lote.maximo, lote.passo);
+        if let Some(m) = &self.filtros.lote_mercado {
+            minimo = minimo.max(m.minimo);
+            maximo = match (maximo.is_zero(), m.maximo.is_zero()) {
+                (true, _) => m.maximo,
+                (false, true) => maximo,
+                (false, false) => maximo.min(m.maximo),
+            };
+            passo = match (passo.is_zero(), m.passo.is_zero()) {
+                (true, _) => m.passo,
+                (false, true) => passo,
+                (false, false) => {
+                    let (fino, grosso) = (passo.min(m.passo), passo.max(m.passo));
+                    if !(grosso % fino).is_zero() {
+                        return Err(invalida(&format!(
+                            "passos incompatíveis: LOT_SIZE {passo}, MARKET_LOT_SIZE {}",
+                            m.passo
+                        )));
+                    }
+                    grosso
+                }
+            };
+        }
+        let nocional_minimo = [
+            self.filtros
+                .nocional
+                .as_ref()
+                .filter(|n| n.minimo_vale_a_mercado),
+            self.filtros
+                .min_nocional
+                .as_ref()
+                .filter(|n| n.minimo_vale_a_mercado),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|n| n.minimo)
+        .max()
+        .unwrap_or(Decimal::ZERO);
         Ok(RegrasSimbolo {
             simbolo: self.simbolo.clone(),
-            qtd_minima: lote.minimo,
-            qtd_maxima: lote.maximo,
-            passo_qtd: lote.passo,
+            qtd_minima: minimo,
+            qtd_maxima: maximo,
+            passo_qtd: passo,
             passo_preco: preco.passo,
             nocional_minimo,
         })
+    }
+
+    /// Máximo nocional que vale para ordem a mercado (`NOTIONAL` com `applyMaxToMarket`).
+    pub fn nocional_maximo_a_mercado(&self) -> Option<Decimal> {
+        self.filtros
+            .nocional
+            .as_ref()
+            .filter(|n| n.maximo_vale_a_mercado)
+            .and_then(|n| n.maximo)
+            .filter(|m| !m.is_zero())
+    }
+
+    /// Por que este par não pode receber ordem a mercado agora, se for o caso: status,
+    /// spot, tipo `MARKET` e filtro desconhecido (não há como saber se é relevante, então
+    /// bloqueia).
+    pub fn bloqueio_a_mercado(&self) -> Option<String> {
+        if self.status != "TRADING" {
+            return Some(format!("{} em {}", self.nome, self.status));
+        }
+        if !self.spot_permitido {
+            return Some(format!("{} sem negociação spot", self.nome));
+        }
+        if !self.tipos_ordem.iter().any(|t| t == "MARKET") {
+            return Some(format!("{} não aceita ordem MARKET", self.nome));
+        }
+        if !self.filtros.desconhecidos.is_empty() {
+            return Some(format!(
+                "{} com filtro desconhecido: {}",
+                self.nome,
+                self.filtros.desconhecidos.join(", ")
+            ));
+        }
+        None
     }
 }
 

@@ -11,8 +11,8 @@ mod tipos;
 
 pub use falsa::{Cancelamento, Comportamento, ExchangeFalsa, Metodo};
 pub use tipos::{
-    Cursor, ErroConsulta, ErroEnvio, EstadoRemoto, Fill, OrdemRemota, PedidoOrdem, RegrasSimbolo,
-    RespostaCancelamento, RespostaOrdem, Saldo,
+    Cursor, ErroConsulta, ErroEnvio, ErroQuantizacao, EstadoRemoto, Fill, OrdemRemota, PedidoOrdem,
+    RegrasSimbolo, RespostaCancelamento, RespostaOrdem, Saldo,
 };
 
 use autotrade_dominio::config::Timeframe;
