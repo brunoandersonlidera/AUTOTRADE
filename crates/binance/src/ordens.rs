@@ -301,6 +301,7 @@ impl ClienteBinance {
             preco,
             comissao,
             ativo_comissao: ativo_comissao.to_owned(),
+            pnl_realizado: Decimal::ZERO,
             em,
         })
     }

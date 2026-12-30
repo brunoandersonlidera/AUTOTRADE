@@ -13,8 +13,8 @@ pub mod reconciliador;
 pub mod robo;
 
 pub use emissor::{
-    Decisao, Finalidade, PedidoEmissao, ResultadoEmissao, client_order_id, decision_id, emitir,
-    emitir_entrada,
+    Decisao, Finalidade, PedidoEmissao, ResultadoEmissao, client_order_id, decisao_stop_corretora,
+    decision_id, emitir, emitir_entrada,
 };
 pub use importacao::{
     DestinoImportacao, RelatorioImportacao, importar_estado_python, ler_estado_python,

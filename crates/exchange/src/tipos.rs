@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-pub use autotrade_dominio::Fill;
 use autotrade_dominio::{
     ClientOrderId, Decimal, EstadoOrdem, Intencao, LadoOrdem, Mercado, Simbolo, TipoOrdem,
 };
+pub use autotrade_dominio::{Fill, Funding};
 
 /// O que vai para a corretora ao criar uma ordem. Sai de uma [`Intencao`] já persistida.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +134,17 @@ pub enum Cursor {
     Inicio,
     /// Depois do negócio com este `id_negocio`.
     AposNegocio(String),
+}
+
+/// Posição de futuros da conta no símbolo, como a corretora a mostra (modo de posição única:
+/// uma posição líquida por símbolo, somando o que o robô e o operador fizeram).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PosicaoCorretora {
+    pub simbolo: Simbolo,
+    /// Positiva = comprada, negativa = vendida, zero = sem posição.
+    pub qtd: Decimal,
+    /// Preço médio de entrada; zero sem posição.
+    pub entrada: Decimal,
 }
 
 /// Saldo de um ativo.
@@ -267,6 +278,9 @@ pub enum ErroConsulta {
     CursorInvalido(String),
     #[error("símbolo sem dados: {0}")]
     SimboloDesconhecido(Simbolo),
+    /// A implementação não tem esta consulta (ex.: preço de marcação no adaptador spot).
+    #[error("consulta não suportada: {0}")]
+    NaoSuportada(String),
 }
 
 #[cfg(test)]

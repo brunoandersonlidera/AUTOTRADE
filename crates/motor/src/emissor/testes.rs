@@ -154,6 +154,9 @@ fn cada_campo_da_decisao_muda_os_ids() {
     let mut x = base.clone();
     x.finalidade = Finalidade::Stop;
     outras.push(x);
+    let mut x = base.clone();
+    x.finalidade = Finalidade::StopCorretora;
+    outras.push(x);
 
     let mut dids = vec![decision_id(&base).unwrap()];
     for o in &outras {
@@ -172,6 +175,59 @@ fn cada_campo_da_decisao_muda_os_ids() {
         decision_id(&base).unwrap(),
         decision_id(&decisao()).unwrap()
     );
+}
+
+#[test]
+fn stop_na_corretora_sai_da_decisao_da_entrada_de_futuros() {
+    let mut entrada = decisao();
+    entrada.mercado = Mercado::Futuros;
+    let s = decisao_stop_corretora(&entrada).unwrap();
+    assert_eq!(
+        decision_id(&s).unwrap().como_str(),
+        "v1|demo|principal|futuros|BTC/USDT|2026-12-29T10:00:00.000Z|venda|stop_corretora"
+    );
+    assert_eq!(
+        Decisao {
+            lado: LadoOrdem::Venda,
+            finalidade: Finalidade::StopCorretora,
+            ..entrada.clone()
+        },
+        s
+    );
+    // Sempre o mesmo, e diferente do stop local e da saída no mesmo candle e lado.
+    let cid = client_order_id(&decision_id(&s).unwrap()).unwrap();
+    assert_eq!(
+        cid,
+        client_order_id(&decision_id(&decisao_stop_corretora(&entrada).unwrap()).unwrap()).unwrap()
+    );
+    for f in [Finalidade::Stop, Finalidade::Saida] {
+        let outra = Decisao {
+            finalidade: f,
+            ..s.clone()
+        };
+        assert_ne!(client_order_id(&decision_id(&outra).unwrap()).unwrap(), cid);
+    }
+    // Vendida: o stop é de compra.
+    entrada.lado = LadoOrdem::Venda;
+    assert_eq!(
+        decisao_stop_corretora(&entrada).unwrap().lado,
+        LadoOrdem::Compra
+    );
+    // Só de entrada de futuros.
+    let mut spot = decisao();
+    assert!(matches!(
+        decisao_stop_corretora(&spot),
+        Err(ErroMotor::DecisaoInvalida(_))
+    ));
+    spot.mercado = Mercado::Futuros;
+    for f in [
+        Finalidade::Saida,
+        Finalidade::Stop,
+        Finalidade::StopCorretora,
+    ] {
+        spot.finalidade = f;
+        assert!(decisao_stop_corretora(&spot).is_err(), "{f:?}");
+    }
 }
 
 #[test]
@@ -417,6 +473,8 @@ fn parcial_grava_executado_e_fill() {
 fn stop_em_futuros_fica_aberta() {
     let mut b = Banco::em_memoria().unwrap();
     let f = falsa();
+    // reduceOnly: a conta precisa ter a posição comprada que o stop fecha (R8.D2).
+    f.definir_posicao_futuros(&btc(), d("1"), d("50000"));
     let mut p = pedido();
     p.decisao.mercado = Mercado::Futuros;
     p.decisao.lado = LadoOrdem::Venda;

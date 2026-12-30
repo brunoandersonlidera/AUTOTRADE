@@ -301,8 +301,13 @@ pub fn corretora_paper<D: Exchange>(
 
 /// Uma linha por evento do ciclo (nada de chave, assinatura ou cabeçalho).
 fn valores_fill(f: &autotrade_armazenamento::ValoresFill) -> String {
+    let pnl = if f.pnl_realizado.is_zero() {
+        String::new()
+    } else {
+        format!(", PnL realizado {}", f.pnl_realizado)
+    };
     format!(
-        "{:?} {} a {}, comissão {} {}, ordem {}",
+        "{:?} {} a {}, comissão {} {}{pnl}, ordem {}",
         f.lado, f.qtd, f.preco, f.comissao, f.ativo_comissao, f.client_order_id
     )
 }
@@ -995,6 +1000,7 @@ mod testes {
             preco: d("100"),
             comissao: d("0"),
             ativo_comissao: "USDT".to_owned(),
+            pnl_realizado: d("0"),
         };
         let rel = RelatorioCiclo {
             negocios: RelatorioLeitura {
@@ -1056,6 +1062,13 @@ mod testes {
         assert!(alerta.contains("gravado Venda 0.5 a 100"), "{alerta}");
         assert!(alerta.contains("recebido Venda 0.7 a 100"), "{alerta}");
         assert!(alerta.ends_with("vale o gravado"), "{alerta}");
+        assert!(!alerta.contains("PnL"), "spot não mostra PnL: {alerta}");
+        let mut futuros = valores("1");
+        futuros.pnl_realizado = d("-2.5");
+        assert_eq!(
+            valores_fill(&futuros),
+            "Venda 1 a 100, comissão 0 USDT, PnL realizado -2.5, ordem web_1"
+        );
         let abertas: Vec<&String> = linhas
             .iter()
             .filter(|l| l.starts_with("ALERTA: ordem aberta fora do robô em BTC/USDT: Venda"))

@@ -11,12 +11,13 @@ mod tipos;
 
 pub use falsa::{Cancelamento, Comportamento, ExchangeFalsa, Metodo};
 pub use tipos::{
-    Cursor, ErroConsulta, ErroEnvio, ErroQuantizacao, EstadoRemoto, Fill, OrdemAbertaConta,
-    OrdemRemota, PedidoOrdem, RegrasSimbolo, RespostaCancelamento, RespostaOrdem, Saldo,
+    Cursor, ErroConsulta, ErroEnvio, ErroQuantizacao, EstadoRemoto, Fill, Funding,
+    OrdemAbertaConta, OrdemRemota, PedidoOrdem, PosicaoCorretora, RegrasSimbolo,
+    RespostaCancelamento, RespostaOrdem, Saldo,
 };
 
 use autotrade_dominio::config::Timeframe;
-use autotrade_dominio::{Candle, ClientOrderId, Decimal, Simbolo};
+use autotrade_dominio::{Candle, ClientOrderId, DateTime, Decimal, Simbolo, Utc};
 
 /// Operações com a corretora. `&self` em tudo: implementações guardam estado com mutabilidade
 /// interior (cliente HTTP, relógio, contadores).
@@ -76,4 +77,29 @@ pub trait Exchange {
 
     /// Último preço negociado do símbolo (o laço confere stops e alvos com ele a cada ciclo).
     fn preco(&self, simbolo: &Simbolo) -> Result<Decimal, ErroConsulta>;
+
+    // --- futuros (R8.D2). O padrão é "não suportada": o adaptador spot não tem nada disso, e
+    // quem chama em futuros trata o erro como consulta que falhou (nunca como "sem posição").
+
+    /// Preço de marcação do símbolo (futuros confere stops e alvos com ele).
+    fn preco_marcacao(&self, simbolo: &Simbolo) -> Result<Decimal, ErroConsulta> {
+        let _ = simbolo;
+        Err(ErroConsulta::NaoSuportada("preço de marcação".to_owned()))
+    }
+
+    /// Posição de futuros da conta no símbolo.
+    fn posicao_futuros(&self, simbolo: &Simbolo) -> Result<PosicaoCorretora, ErroConsulta> {
+        let _ = simbolo;
+        Err(ErroConsulta::NaoSuportada("posição de futuros".to_owned()))
+    }
+
+    /// Pagamentos de funding do símbolo a partir de `desde` (inclusive), na ordem do instante.
+    fn fundings(
+        &self,
+        simbolo: &Simbolo,
+        desde: DateTime<Utc>,
+    ) -> Result<Vec<Funding>, ErroConsulta> {
+        let _ = (simbolo, desde);
+        Err(ErroConsulta::NaoSuportada("funding".to_owned()))
+    }
 }

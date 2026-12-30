@@ -96,6 +96,7 @@ fn fill(id_negocio: &str, lado: LadoOrdem, qtd: &str, preco: &str) -> Fill {
         preco: d(preco),
         comissao: Decimal::ZERO,
         ativo_comissao: "USDT".into(),
+        pnl_realizado: Decimal::ZERO,
         em: t(5),
     }
 }
@@ -2539,5 +2540,588 @@ fn liberacao_e_recusada_com_saida_do_robo_em_cada_estado_sem_desfecho() {
         assert_eq!(posicoes(&b)[0].qtd, d("2"), "{alvo:?}");
         assert_eq!(res(&b, "a").devolvido, Decimal::ZERO, "{alvo:?}");
         assert_eq!(livres(&b), vec![("m1".to_owned(), d("0.5"))], "{alvo:?}");
+    }
+}
+
+// --- R8.D2: futuros --------------------------------------------------------------------------
+
+fn nova_f(decisao: &str, cid: &str, lado: LadoOrdem, qtd: &str) -> NovaIntencao {
+    NovaIntencao {
+        mercado: Mercado::Futuros,
+        lado,
+        qtd: d(qtd),
+        ..nova(decisao, cid)
+    }
+}
+
+/// Entrada de futuros protegida, com reserva de 20 USDT de margem.
+fn entrada_f(b: &mut Banco, dd: &str, cid: &str, lado: LadoOrdem, stop: &str) {
+    b.inserir_entrada_protegida(
+        "binance",
+        &Intencao::nova(nova_f(dd, cid, lado, "2")).unwrap(),
+        &reserva("20"),
+        &protecao(stop, None),
+        |_| Ok::<(), String>(()),
+    )
+    .unwrap()
+    .unwrap();
+}
+
+fn fill_f(cid: &str, id_negocio: &str, lado: LadoOrdem, qtd: &str, preco: &str) -> Fill {
+    Fill {
+        mercado: Mercado::Futuros,
+        client_order_id: ClientOrderId::novo(cid).unwrap(),
+        ..fill(id_negocio, lado, qtd, preco)
+    }
+}
+
+fn posicoes_f(b: &Banco) -> Vec<PosicaoAberta> {
+    b.posicoes_abertas("binance", Ambiente::Demo, "principal", Mercado::Futuros)
+        .unwrap()
+}
+
+/// O stop na corretora (STOP_MARKET reduceOnly) de uma entrada.
+fn stop_f(dd: &str, cid: &str, lado: LadoOrdem, qtd: &str, disparo: &str) -> Intencao {
+    let mut n = nova_f(dd, cid, lado, qtd);
+    n.tipo = TipoOrdem::StopMercado {
+        disparo: d(disparo),
+    };
+    n.reduzir_apenas = true;
+    Intencao::nova(n).unwrap()
+}
+
+fn total_intencoes(b: &Banco) -> i64 {
+    b.conn
+        .query_row("SELECT count(*) FROM intencoes", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn banco_na_versao_8_sobe_para_a_9_sem_perder_razao_nem_divergencias() {
+    let p = Pasta::nova();
+    {
+        let mut c = Connection::open(p.banco()).unwrap();
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        assert_eq!(migracoes::migrar_ate(&mut c, 8).unwrap(), 8);
+        c.execute_batch(
+            "INSERT INTO fills (venue, ambiente, conta, mercado, simbolo, id_negocio, id_ordem,
+                 id_externo, lado, qtd, preco, comissao, ativo_comissao, em, registrado_em)
+             VALUES ('binance', 'demo', 'principal', 'spot', 'BTC/USDT', 'n1', 'o1', 'c1',
+                 'compra', '1', '10', '0.1', 'USDT', '2026-01-01T00:00:00Z',
+                 '2026-01-01T00:00:00Z');
+             INSERT INTO lancamentos (id, origem, fill_id, venue, ambiente, conta, ativo, motivo,
+                 valor, registrado_em) VALUES (7, 'fill/x', 1, 'binance', 'demo', 'principal',
+                 'USDT', 'negocio', '-10', '2026-01-01T00:00:00Z');
+             INSERT INTO lancamentos (id, origem, fill_id, venue, ambiente, conta, ativo, motivo,
+                 valor, registrado_em, estorno_de) VALUES (9, 'estorno/x', NULL, 'binance',
+                 'demo', 'principal', 'USDT', 'ajuste', '10', '2026-01-01T00:00:00Z', 7);
+             INSERT INTO divergencias_fill (fill_id, id_externo, lado, qtd, preco, comissao,
+                 ativo_comissao, registrado_em) VALUES (1, 'c1', 'compra', '2', '10', '0.1',
+                 'USDT', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+    let mut b = Banco::abrir(&p.banco()).unwrap();
+    assert_eq!(b.versao_esquema().unwrap(), 9);
+    let ids: Vec<(i64, Option<i64>)> = b
+        .conn
+        .prepare("SELECT id, estorno_de FROM lancamentos ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(ids, vec![(7, None), (9, Some(7))], "mesmos ids e estorno");
+    let l = b.lancamentos().unwrap();
+    assert_eq!(
+        (l[0].motivo.as_str(), l[0].valor, l[1].valor),
+        ("negocio", d("-10"), d("10"))
+    );
+    let dv = b.divergencias_fill_desde(0).unwrap();
+    assert_eq!(dv.len(), 1);
+    assert_eq!(
+        (dv[0].recebido.qtd, dv[0].recebido.pnl_realizado),
+        (d("2"), d("0"))
+    );
+    assert_eq!(dv[0].gravado.pnl_realizado, d("0"));
+    let f = b
+        .fills_da_ordem(
+            "binance",
+            Ambiente::Demo,
+            "principal",
+            Mercado::Spot,
+            &cid1(),
+        )
+        .unwrap();
+    assert_eq!(f[0].pnl_realizado, d("0"));
+    // A autorreferência aponta para a tabela nova, as chaves batem e os gatilhos voltaram.
+    let sql: String = b
+        .conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'lancamentos'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!sql.contains("_v9"), "{sql}");
+    let tabelas: i64 = b
+        .conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE '%_v9'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tabelas, 0);
+    let violacoes: i64 = b
+        .conn
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(violacoes, 0);
+    assert!(
+        b.conn
+            .execute(
+                "INSERT INTO lancamentos (origem, venue, ambiente, conta, ativo, motivo, valor,
+                     registrado_em, estorno_de) VALUES ('x', 'b', 'demo', 'c', 'USDT', 'ajuste',
+                     '1', 'x', 999)",
+                []
+            )
+            .is_err(),
+        "estorno de lançamento que não existe"
+    );
+    for sql in [
+        "UPDATE lancamentos SET valor = '0'",
+        "DELETE FROM lancamentos",
+        "UPDATE divergencias_fill SET qtd = '9'",
+        "DELETE FROM divergencias_fill",
+        "INSERT INTO lancamentos (origem, venue, ambiente, conta, ativo, motivo, valor,
+             registrado_em) VALUES ('y', 'b', 'demo', 'c', 'USDT', 'outro', '1', 'x')",
+    ] {
+        assert!(b.conn.execute(sql, []).is_err(), "{sql}");
+    }
+    // Os motivos novos entram.
+    b.registrar_fill(&fill_f("c9", "n9", LadoOrdem::Venda, "1", "10"))
+        .unwrap();
+}
+
+#[test]
+fn fill_de_futuros_lanca_pnl_e_taxa_na_margem_e_nao_move_base_nem_cotacao() {
+    let mut b = Banco::em_memoria().unwrap();
+    let mut f = fill_f("c1", "n1", LadoOrdem::Venda, "1", "100");
+    f.pnl_realizado = d("-3.5");
+    f.comissao = d("0.2");
+    assert!(b.registrar_fill(&f).unwrap());
+    let l = b.lancamentos().unwrap();
+    let resumo: Vec<(&str, &str, Decimal)> = l
+        .iter()
+        .map(|l| (l.ativo.as_str(), l.motivo.as_str(), l.valor))
+        .collect();
+    assert_eq!(
+        resumo,
+        vec![
+            ("USDT", "pnl_realizado", d("-3.5")),
+            ("USDT", "taxa", d("-0.2"))
+        ]
+    );
+    assert_eq!(
+        b.saldo_lancado("binance", Ambiente::Demo, "principal", "USDT")
+            .unwrap(),
+        d("-3.7")
+    );
+    let lido = b
+        .fills_da_ordem(
+            "binance",
+            Ambiente::Demo,
+            "principal",
+            Mercado::Futuros,
+            &cid1(),
+        )
+        .unwrap();
+    assert_eq!(lido, vec![f.clone()]);
+    // Sem PnL (fill que abre), só a taxa; nada de base.
+    let mut g = fill_f("c1", "n2", LadoOrdem::Compra, "1", "100");
+    g.comissao = d("0.1");
+    b.registrar_fill(&g).unwrap();
+    assert_eq!(b.lancamentos().unwrap().len(), 3);
+    assert_eq!(
+        b.saldo_lancado("binance", Ambiente::Demo, "principal", "BTC")
+            .unwrap(),
+        d("0")
+    );
+    // O mesmo negócio com outro PnL é divergência; igual, não.
+    assert!(!b.registrar_fill(&f).unwrap());
+    assert_eq!(b.total_divergencias_fill().unwrap(), 0);
+    let mut outro = f.clone();
+    outro.pnl_realizado = d("-3.6");
+    assert!(!b.registrar_fill(&outro).unwrap());
+    let dv = b.divergencias_fill_desde(0).unwrap();
+    assert_eq!(dv.len(), 1);
+    assert_eq!(
+        (dv[0].gravado.pnl_realizado, dv[0].recebido.pnl_realizado),
+        (d("-3.5"), d("-3.6"))
+    );
+    assert_eq!(b.lancamentos().unwrap().len(), 3, "vale o gravado");
+    // Spot com PnL é erro e não grava nada.
+    let mut s = fill("n3", LadoOrdem::Venda, "1", "100");
+    s.pnl_realizado = d("1");
+    assert!(matches!(
+        b.registrar_fill(&s),
+        Err(ErroArmazenamento::Invalida(_))
+    ));
+    assert_eq!(b.total_fills().unwrap(), 2);
+}
+
+#[test]
+fn futuros_tem_posicao_vendida_e_o_spot_nao() {
+    use LadoOrdem::{Compra, Venda};
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_f(&mut b, "v1", "cv1", Venda, "110");
+    b.registrar_fill(&fill_f("cv1", "n1", Venda, "2", "100"))
+        .unwrap();
+    // Comissão em BTC não muda o tamanho em futuros (no spot mudaria).
+    let mut com_base = fill_f("cv1", "n2", Venda, "0", "100");
+    com_base.qtd = d("0.000001");
+    com_base.comissao = d("0.5");
+    com_base.ativo_comissao = "BTC".into();
+    b.registrar_fill(&com_base).unwrap();
+    let p = posicoes_f(&b);
+    assert_eq!(p.len(), 1);
+    assert_eq!((p[0].lado, p[0].qtd), (Lado::Vendido, d("2.000001")));
+    assert_eq!(p[0].decision_id_entrada, did("v1"));
+    assert_eq!(p[0].protecao, Some(protecao("110", None)));
+    assert_eq!(p[0].entrada, d("100"));
+    // Uma entrada de compra mais nova, com fill menor que a vendida: a posição continua
+    // vendida, e a entrada que vale é a de venda (não a mais recente).
+    entrada_f(&mut b, "c0", "cc0", Compra, "90");
+    b.registrar_fill(&fill_f("cc0", "n2b", Compra, "0.25", "100"))
+        .unwrap();
+    let p = posicoes_f(&b);
+    assert_eq!((p[0].lado, p[0].qtd), (Lado::Vendido, d("1.750001")));
+    assert_eq!(p[0].decision_id_entrada, did("v1"));
+    assert_eq!(p[0].protecao, Some(protecao("110", None)));
+    b.registrar_fill(&fill_f("cc0", "n2c", Venda, "0.25", "100"))
+        .unwrap();
+    // Uma saída do robô (compra) fecha parte e devolve a margem na proporção.
+    b.inserir_intencao(
+        "binance",
+        &Intencao::nova(nova_f("s1", "cs1", Compra, "0.5")).unwrap(),
+        None,
+    )
+    .unwrap();
+    b.registrar_fill(&fill_f("cs1", "n3", Compra, "0.5", "90"))
+        .unwrap();
+    let p = posicoes_f(&b);
+    assert_eq!((p[0].lado, p[0].qtd), (Lado::Vendido, d("1.500001")));
+    assert_eq!(res(&b, "v1").devolvido, d("5"), "20 × 0,5 / 2");
+    // Uma compra manual não conta; a saída do resto zera.
+    b.registrar_fill(&fill_f("web1", "n4", Compra, "9", "90"))
+        .unwrap();
+    assert_eq!(posicoes_f(&b)[0].qtd, d("1.500001"));
+    b.inserir_intencao(
+        "binance",
+        &Intencao::nova(nova_f("s2", "cs2", Compra, "1.500001")).unwrap(),
+        None,
+    )
+    .unwrap();
+    b.registrar_fill(&fill_f("cs2", "n5", Compra, "1.500001", "90"))
+        .unwrap();
+    assert!(posicoes_f(&b).is_empty());
+    // Depois, uma comprada no mesmo símbolo usa a entrada de compra, não a de venda.
+    entrada_f(&mut b, "c1", "cc1", Compra, "80");
+    b.registrar_fill(&fill_f("cc1", "n6", Compra, "1", "95"))
+        .unwrap();
+    let p = posicoes_f(&b);
+    assert_eq!((p[0].lado, p[0].qtd), (Lado::Comprado, d("1")));
+    assert_eq!(p[0].decision_id_entrada, did("c1"));
+    assert_eq!(p[0].protecao, Some(protecao("80", None)));
+    // E a vendida que voltar usa a de venda mais recente com fill.
+    b.inserir_intencao(
+        "binance",
+        &Intencao::nova(nova_f("s3", "cs3", Venda, "1")).unwrap(),
+        None,
+    )
+    .unwrap();
+    b.registrar_fill(&fill_f("cs3", "n7", Venda, "1", "95"))
+        .unwrap();
+    entrada_f(&mut b, "v2", "cv2", Venda, "120");
+    b.registrar_fill(&fill_f("cv2", "n8", Venda, "0.3", "101"))
+        .unwrap();
+    let p = posicoes_f(&b);
+    assert_eq!((p[0].lado, p[0].qtd), (Lado::Vendido, d("0.3")));
+    assert_eq!(p[0].decision_id_entrada, did("v2"));
+    b.registrar_fill(&fill_f("web2", "n9", Venda, "0.1", "101"))
+        .unwrap();
+    // Spot: venda além da posição do robô não vira vendida.
+    let mut n = nova("e1", "ce1");
+    n.qtd = d("1");
+    b.inserir_entrada("binance", &Intencao::nova(n).unwrap(), Some(&reserva("10")))
+        .unwrap();
+    let mut s = fill("m1", Compra, "1", "10");
+    s.client_order_id = ClientOrderId::novo("ce1").unwrap();
+    b.registrar_fill(&s).unwrap();
+    b.inserir_intencao(
+        "binance",
+        &Intencao::nova(NovaIntencao {
+            lado: Venda,
+            qtd: d("3"),
+            ..nova("x1", "cx1")
+        })
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    let mut v = fill("m2", Venda, "3", "10");
+    v.client_order_id = ClientOrderId::novo("cx1").unwrap();
+    b.registrar_fill(&v).unwrap();
+    assert!(posicoes(&b).is_empty());
+    // Nem com uma entrada de venda no spot.
+    b.inserir_entrada(
+        "binance",
+        &Intencao::nova(NovaIntencao {
+            lado: Venda,
+            qtd: d("1"),
+            ..nova("ev1", "cev1")
+        })
+        .unwrap(),
+        Some(&reserva("10")),
+    )
+    .unwrap();
+    let mut ev = fill("m3", Venda, "1", "10");
+    ev.client_order_id = ClientOrderId::novo("cev1").unwrap();
+    b.registrar_fill(&ev).unwrap();
+    assert!(posicoes(&b).is_empty());
+    assert!(
+        b.vendas_manuais_livres(
+            "binance",
+            Ambiente::Demo,
+            "principal",
+            Mercado::Futuros,
+            &btc()
+        )
+        .unwrap()
+        .is_empty(),
+        "vendida não tem vendas manuais a liberar"
+    );
+}
+
+#[test]
+fn stop_na_corretora_e_vinculado_a_entrada_e_conferido() {
+    use LadoOrdem::{Compra, Venda};
+    let mut b = Banco::em_memoria().unwrap();
+    entrada_f(&mut b, "e1", "ce1", Compra, "90");
+    let recusa = |b: &mut Banco, entrada: &str, s: &Intencao, trecho: &str| {
+        let antes = total_intencoes(b);
+        match b.inserir_stop_da_entrada("binance", &did(entrada), s) {
+            Err(ErroArmazenamento::StopRecusado(m)) => assert!(m.contains(trecho), "{m}"),
+            outro => panic!("esperava recusa com {trecho:?}, veio {outro:?}"),
+        }
+        assert_eq!(total_intencoes(b), antes, "nada gravado");
+    };
+    let bom = stop_f("st1", "cst1", Venda, "1.5", "90");
+    recusa(&mut b, "e1", &bom, "sem fill");
+    b.registrar_fill(&fill_f("ce1", "n1", Compra, "1.5", "100"))
+        .unwrap();
+    recusa(&mut b, "nada", &bom, "desconhecida");
+    recusa(
+        &mut b,
+        "e1",
+        &stop_f("st1", "cst1", Venda, "1.6", "90"),
+        "maior",
+    );
+    recusa(
+        &mut b,
+        "e1",
+        &stop_f("st1", "cst1", Venda, "1.5", "89"),
+        "diferente",
+    );
+    recusa(
+        &mut b,
+        "e1",
+        &stop_f("st1", "cst1", Compra, "1.5", "90"),
+        "fechar",
+    );
+    let mut mercado = nova_f("st1", "cst1", Venda, "1.5");
+    mercado.reduzir_apenas = true;
+    recusa(
+        &mut b,
+        "e1",
+        &Intencao::nova(mercado).unwrap(),
+        "STOP_MARKET",
+    );
+    let mut outra_conta = nova_f("st1", "cst1", Venda, "1.5");
+    outra_conta.tipo = TipoOrdem::StopMercado { disparo: d("90") };
+    outra_conta.reduzir_apenas = true;
+    outra_conta.conta = "outra".into();
+    recusa(
+        &mut b,
+        "e1",
+        &Intencao::nova(outra_conta).unwrap(),
+        "outra venue",
+    );
+    let mut outro_simbolo = nova_f("st1", "cst1", Venda, "1.5");
+    outro_simbolo.tipo = TipoOrdem::StopMercado { disparo: d("90") };
+    outro_simbolo.reduzir_apenas = true;
+    outro_simbolo.simbolo = Simbolo::novo("ETH", "USDT").unwrap();
+    recusa(
+        &mut b,
+        "e1",
+        &Intencao::nova(outro_simbolo).unwrap(),
+        "símbolo",
+    );
+    match b.inserir_stop_da_entrada("outra", &did("e1"), &bom) {
+        Err(ErroArmazenamento::StopRecusado(m)) => assert!(m.contains("outra venue"), "{m}"),
+        outro => panic!("{outro:?}"),
+    }
+    // Entrada sem proteção, intenção que não é entrada e entrada do spot.
+    b.inserir_entrada(
+        "binance",
+        &Intencao::nova(nova_f("e2", "ce2", Compra, "1")).unwrap(),
+        Some(&reserva("10")),
+    )
+    .unwrap();
+    b.registrar_fill(&fill_f("ce2", "n2", Compra, "1", "100"))
+        .unwrap();
+    recusa(
+        &mut b,
+        "e2",
+        &stop_f("st2", "cst2", Venda, "1", "90"),
+        "proteção",
+    );
+    b.inserir_intencao(
+        "binance",
+        &Intencao::nova(nova_f("x1", "cx1", Venda, "1")).unwrap(),
+        None,
+    )
+    .unwrap();
+    recusa(
+        &mut b,
+        "x1",
+        &stop_f("st2", "cst2", Venda, "1", "90"),
+        "não é entrada",
+    );
+    entrada_protegida(&mut b, "sp1", "csp1", &protecao("9", None));
+    recusa(
+        &mut b,
+        "sp1",
+        &stop_f("st2", "cst2", Venda, "1", "9"),
+        "só em futuros",
+    );
+    assert_eq!(b.stop_da_entrada(&did("e1")).unwrap(), None);
+
+    // O certo grava o stop em PREPARADA e o vínculo; um segundo é recusado.
+    b.inserir_stop_da_entrada("binance", &did("e1"), &bom)
+        .unwrap();
+    let g = b.stop_da_entrada(&did("e1")).unwrap().unwrap();
+    assert_eq!(g.intencao, bom);
+    assert_eq!(g.venue, "binance");
+    assert_eq!(b.stop_da_entrada(&did("e2")).unwrap(), None);
+    recusa(
+        &mut b,
+        "e1",
+        &stop_f("st3", "cst3", Venda, "1", "90"),
+        "já tem stop",
+    );
+    // De novo a mesma decisão: recusada pelo vínculo antes de chegar ao Duplicada.
+    recusa(&mut b, "e1", &bom, "já tem stop");
+    for sql in [
+        "UPDATE stops_corretora SET criado_em = 'x'",
+        "DELETE FROM stops_corretora",
+    ] {
+        assert!(b.conn.execute(sql, []).is_err(), "{sql}");
+    }
+    // O stop não é entrada: não bloqueia nem conta como entrada, e o fill dele fecha a
+    // posição e devolve a margem como uma saída.
+    let p = posicoes_f(&b);
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        p[0].decision_id_entrada,
+        did("e2"),
+        "a entrada mais recente com fill"
+    );
+    b.registrar_fill(&fill_f("cst1", "n3", Venda, "1.5", "89"))
+        .unwrap();
+    assert_eq!(posicoes_f(&b)[0].qtd, d("1"));
+    assert_eq!(res(&b, "e1").devolvido, d("15"), "20 × 1,5 / 2");
+}
+
+#[test]
+fn funding_e_gravado_uma_vez_com_lancamento_e_nao_muda() {
+    let mut b = Banco::em_memoria().unwrap();
+    let fd = |simbolo: &str, em: i64, valor: &str| Funding {
+        venue: "binance".into(),
+        ambiente: Ambiente::Demo,
+        conta: "principal".into(),
+        simbolo: simbolo.parse().unwrap(),
+        id_externo: format!("tran-{simbolo}-{em}"),
+        valor: d(valor),
+        ativo: "USDT".into(),
+        em: t(em),
+    };
+    let a = fd("BTC/USDT", 0, "-0.02");
+    assert_eq!(b.registrar_funding(&a).unwrap(), ResultadoFunding::Novo);
+    assert_eq!(b.registrar_funding(&a).unwrap(), ResultadoFunding::Repetido);
+    let l = b.lancamentos().unwrap();
+    assert_eq!(l.len(), 1);
+    assert_eq!(
+        (l[0].ativo.as_str(), l[0].motivo.as_str(), l[0].valor),
+        ("USDT", "funding", d("-0.02"))
+    );
+    assert!(
+        l[0].origem
+            .starts_with("funding/binance/demo/principal/BTC/USDT/")
+    );
+    // Outro valor (ou outro id) no mesmo símbolo e instante: o gravado vale.
+    for outro in [
+        fd("BTC/USDT", 0, "-0.03"),
+        Funding {
+            id_externo: "outro".into(),
+            ..a.clone()
+        },
+        Funding {
+            ativo: "USDC".into(),
+            ..a.clone()
+        },
+    ] {
+        assert_eq!(
+            b.registrar_funding(&outro).unwrap(),
+            ResultadoFunding::Divergente { gravado: a.clone() }
+        );
+    }
+    assert_eq!(b.lancamentos().unwrap().len(), 1);
+    // Outro símbolo no mesmo instante, ou o mesmo em outro instante, é outro pagamento.
+    let e = fd("ETH/USDT", 0, "0.5");
+    let z = fd("BTC/USDT", 8, "0");
+    assert_eq!(b.registrar_funding(&e).unwrap(), ResultadoFunding::Novo);
+    assert_eq!(b.registrar_funding(&z).unwrap(), ResultadoFunding::Novo);
+    assert_eq!(b.lancamentos().unwrap().len(), 2, "funding zero não lança");
+    assert_eq!(
+        b.saldo_lancado("binance", Ambiente::Demo, "principal", "USDT")
+            .unwrap(),
+        d("0.48")
+    );
+    assert_eq!(
+        b.fundings("binance", Ambiente::Demo, "principal").unwrap(),
+        vec![a.clone(), e, z]
+    );
+    assert!(
+        b.fundings("binance", Ambiente::Producao, "principal")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        b.fundings("binance", Ambiente::Demo, "outra")
+            .unwrap()
+            .is_empty()
+    );
+    let mut vazio = a.clone();
+    vazio.id_externo = " ".into();
+    assert!(matches!(
+        b.registrar_funding(&vazio),
+        Err(ErroArmazenamento::Invalida(_))
+    ));
+    for sql in ["UPDATE funding SET valor = '0'", "DELETE FROM funding"] {
+        assert!(b.conn.execute(sql, []).is_err(), "{sql}");
     }
 }

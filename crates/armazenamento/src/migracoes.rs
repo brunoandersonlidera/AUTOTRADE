@@ -356,6 +356,98 @@ CREATE TRIGGER liberacao_fills_nao_apaga BEFORE DELETE ON liberacao_fills
 BEGIN SELECT RAISE(ABORT, 'prova da liberação não é apagada'); END;
 ";
 
+/// R8.D2: futuros. O fill guarda o PnL realizado que a corretora informa; o razão ganha os
+/// motivos `pnl_realizado` e `funding` (o SQLite não muda um CHECK: a tabela é refeita com os
+/// mesmos dados e ids, e a autorreferência `estorno_de` passa a apontar para a tabela nova pelo
+/// RENAME); a divergência de fill compara também o PnL (refeita do mesmo jeito, para a chave
+/// incluir o PnL). Funding e o vínculo entre a entrada e o stop na corretora são só inserções.
+const V9: &str = "
+ALTER TABLE fills ADD COLUMN pnl_realizado TEXT NOT NULL DEFAULT '0';
+
+CREATE TABLE lancamentos_v9 (
+    id            INTEGER PRIMARY KEY,
+    origem        TEXT NOT NULL,
+    fill_id       INTEGER REFERENCES fills (id),
+    venue         TEXT NOT NULL,
+    ambiente      TEXT NOT NULL CHECK (ambiente IN ('demo','producao')),
+    conta         TEXT NOT NULL,
+    ativo         TEXT NOT NULL,
+    motivo        TEXT NOT NULL CHECK (motivo IN ('negocio','taxa','transferencia','ajuste',
+                                                  'pnl_realizado','funding')),
+    valor         TEXT NOT NULL,
+    registrado_em TEXT NOT NULL,
+    estorno_de    INTEGER REFERENCES lancamentos_v9 (id),
+    UNIQUE (origem, ativo, motivo)
+);
+INSERT INTO lancamentos_v9 (id, origem, fill_id, venue, ambiente, conta, ativo, motivo, valor,
+        registrado_em, estorno_de)
+    SELECT id, origem, fill_id, venue, ambiente, conta, ativo, motivo, valor, registrado_em,
+        estorno_de
+    FROM lancamentos ORDER BY id;
+DROP TRIGGER lancamentos_imutaveis;
+DROP TRIGGER lancamentos_nao_apaga;
+DROP TABLE lancamentos;
+ALTER TABLE lancamentos_v9 RENAME TO lancamentos;
+CREATE TRIGGER lancamentos_imutaveis BEFORE UPDATE ON lancamentos
+BEGIN SELECT RAISE(ABORT, 'lançamentos são imutáveis'); END;
+CREATE TRIGGER lancamentos_nao_apaga BEFORE DELETE ON lancamentos
+BEGIN SELECT RAISE(ABORT, 'lançamentos não são apagados'); END;
+
+CREATE TABLE divergencias_fill_v9 (
+    id             INTEGER PRIMARY KEY,
+    fill_id        INTEGER NOT NULL REFERENCES fills (id),
+    id_externo     TEXT NOT NULL,
+    lado           TEXT NOT NULL CHECK (lado IN ('compra','venda')),
+    qtd            TEXT NOT NULL,
+    preco          TEXT NOT NULL,
+    comissao       TEXT NOT NULL,
+    ativo_comissao TEXT NOT NULL,
+    pnl_realizado  TEXT NOT NULL DEFAULT '0',
+    registrado_em  TEXT NOT NULL,
+    UNIQUE (fill_id, id_externo, lado, qtd, preco, comissao, ativo_comissao, pnl_realizado)
+);
+INSERT INTO divergencias_fill_v9 (id, fill_id, id_externo, lado, qtd, preco, comissao,
+        ativo_comissao, registrado_em)
+    SELECT id, fill_id, id_externo, lado, qtd, preco, comissao, ativo_comissao, registrado_em
+    FROM divergencias_fill ORDER BY id;
+DROP TRIGGER divergencias_fill_imutaveis;
+DROP TRIGGER divergencias_fill_nao_apaga;
+DROP TABLE divergencias_fill;
+ALTER TABLE divergencias_fill_v9 RENAME TO divergencias_fill;
+CREATE TRIGGER divergencias_fill_imutaveis BEFORE UPDATE ON divergencias_fill
+BEGIN SELECT RAISE(ABORT, 'divergência é imutável'); END;
+CREATE TRIGGER divergencias_fill_nao_apaga BEFORE DELETE ON divergencias_fill
+BEGIN SELECT RAISE(ABORT, 'divergência não é apagada'); END;
+
+CREATE TABLE funding (
+    id            INTEGER PRIMARY KEY,
+    venue         TEXT NOT NULL,
+    ambiente      TEXT NOT NULL CHECK (ambiente IN ('demo','producao')),
+    conta         TEXT NOT NULL,
+    simbolo       TEXT NOT NULL,
+    id_externo    TEXT NOT NULL,
+    valor         TEXT NOT NULL,
+    ativo         TEXT NOT NULL,
+    em            TEXT NOT NULL,
+    registrado_em TEXT NOT NULL,
+    UNIQUE (venue, ambiente, conta, simbolo, em)
+);
+CREATE TRIGGER funding_imutavel BEFORE UPDATE ON funding
+BEGIN SELECT RAISE(ABORT, 'funding é imutável'); END;
+CREATE TRIGGER funding_nao_apaga BEFORE DELETE ON funding
+BEGIN SELECT RAISE(ABORT, 'funding não é apagado'); END;
+
+CREATE TABLE stops_corretora (
+    entrada_id INTEGER PRIMARY KEY REFERENCES intencoes (id),
+    stop_id    INTEGER NOT NULL UNIQUE REFERENCES intencoes (id),
+    criado_em  TEXT NOT NULL
+);
+CREATE TRIGGER stops_corretora_imutaveis BEFORE UPDATE ON stops_corretora
+BEGIN SELECT RAISE(ABORT, 'vínculo do stop é imutável'); END;
+CREATE TRIGGER stops_corretora_nao_apaga BEFORE DELETE ON stops_corretora
+BEGIN SELECT RAISE(ABORT, 'vínculo do stop não é apagado'); END;
+";
+
 /// Migrações em ordem; versões começam em 1 e crescem de 1 em 1.
 pub(crate) const MIGRACOES: &[(i64, &str)] = &[
     (1, V1),
@@ -366,6 +458,7 @@ pub(crate) const MIGRACOES: &[(i64, &str)] = &[
     (6, V6),
     (7, V7),
     (8, V8),
+    (9, V9),
 ];
 
 pub(crate) fn ultima_versao() -> i64 {

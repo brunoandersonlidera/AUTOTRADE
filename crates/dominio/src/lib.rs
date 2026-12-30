@@ -17,7 +17,7 @@ pub use candle::Candle;
 pub use config::Config;
 pub use credenciais::{Credenciais, Segredo};
 pub use erro::ErroDominio;
-pub use fill::Fill;
+pub use fill::{Fill, Funding};
 pub use mercado::{Ambiente, Lado, LadoOrdem, Mercado, Simbolo};
 pub use ordem::{
     ClientOrderId, DecisionId, EstadoOrdem, Intencao, NovaIntencao, TipoOrdem, Transicao,

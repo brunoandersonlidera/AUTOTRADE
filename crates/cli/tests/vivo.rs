@@ -585,6 +585,7 @@ fn posicao_com_venda_manual(b: &mut Banco, conta: &str, dd: &str, cid: &str) {
         preco: d("30"),
         comissao: Decimal::ZERO,
         ativo_comissao: "USDT".into(),
+        pnl_realizado: Decimal::ZERO,
         em: t(em),
     };
     b.registrar_fill(&fill(cid, &format!("{cid}-e"), LadoOrdem::Compra, "2", 3))

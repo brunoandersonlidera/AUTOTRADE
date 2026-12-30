@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use autotrade_dominio::{
     Ambiente, ClientOrderId, DateTime, Decimal, DecisionId, ErroDominio, EstadoOrdem, Fill,
-    Intencao, LadoOrdem, Mercado, NovaIntencao, Simbolo, TipoOrdem, Transicao, Utc,
+    Funding, Intencao, Lado, LadoOrdem, Mercado, NovaIntencao, Simbolo, TipoOrdem, Transicao, Utc,
 };
 use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -55,6 +55,9 @@ pub enum ErroArmazenamento {
     /// Liberação de venda manual recusada (nada foi gravado).
     #[error("liberação recusada: {0}")]
     LiberacaoRecusada(String),
+    /// Stop na corretora recusado (nada foi gravado, R8.D2).
+    #[error("stop recusado: {0}")]
+    StopRecusado(String),
 }
 
 type Res<T> = Result<T, ErroArmazenamento>;
@@ -196,6 +199,7 @@ pub struct ValoresFill {
     pub preco: Decimal,
     pub comissao: Decimal,
     pub ativo_comissao: String,
+    pub pnl_realizado: Decimal,
 }
 
 /// Negócio recebido de novo com valores diferentes dos gravados (R7b.D1). O gravado vale.
@@ -250,12 +254,15 @@ pub struct Liberacao {
     pub provas: Vec<(String, Decimal)>,
 }
 
-/// Posição aberta pelo robô num símbolo, lida dos fills gravados (spot: só comprada).
+/// Posição aberta pelo robô num símbolo, lida dos fills gravados (spot: só comprada; futuros:
+/// comprada ou vendida, R8.D2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PosicaoAberta {
     pub simbolo: Simbolo,
-    /// Compras − vendas − comissão paga no ativo base, nos fills das ordens do robô no símbolo
-    /// (fill de ordem manual não conta, R7.D4).
+    pub lado: Lado,
+    /// Tamanho da posição, sempre positivo: |compras − vendas|, menos a comissão paga no ativo
+    /// base no spot, nos fills das ordens do robô no símbolo (fill de ordem manual não conta,
+    /// R7.D4).
     pub qtd: Decimal,
     /// Entrada mais recente com fill no símbolo.
     pub decision_id_entrada: DecisionId,
@@ -265,6 +272,17 @@ pub struct PosicaoAberta {
     pub aberta_em: DateTime<Utc>,
     /// `None` só para entradas gravadas sem proteção (antes da R7.D1).
     pub protecao: Option<Protecao>,
+}
+
+/// Resultado de [`Banco::registrar_funding`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultadoFunding {
+    /// Gravado agora, com o lançamento no razão.
+    Novo,
+    /// Já gravado com os mesmos valores: nada muda.
+    Repetido,
+    /// Já gravado com outros valores: nada muda e o gravado vale (quem chamou alerta).
+    Divergente { gravado: Funding },
 }
 
 /// Base da perda diária gravada (SPEC-002 P8).
@@ -526,10 +544,6 @@ impl Banco {
                 "reserva sem ativo ou com valor ≤ 0",
             ));
         }
-        let (tipo, disparo) = match i.tipo() {
-            TipoOrdem::Mercado => ("mercado", None),
-            TipoOrdem::StopMercado { disparo } => ("stop_mercado", Some(disparo.to_string())),
-        };
         let criada = texto::instante(i.criada_em());
         let tx = self
             .conn
@@ -567,42 +581,7 @@ impl Banco {
                 return Ok(Err(recusa));
             }
         }
-        tx.execute(
-            "INSERT INTO intencoes (decision_id, venue, ambiente, conta, mercado, simbolo, lado,
-                 tipo, disparo, qtd, reduzir_apenas, versao_politica, tipo_id_externo, id_externo,
-                 estado, criada_em, atualizada_em, entrada)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16,
-                 ?17)",
-            params![
-                i.decision_id().como_str(),
-                venue,
-                texto::ambiente(i.ambiente()),
-                i.conta(),
-                texto::mercado(i.mercado()),
-                i.simbolo().to_string(),
-                texto::lado(i.lado()),
-                tipo,
-                disparo,
-                i.qtd().to_string(),
-                i.reduzir_apenas(),
-                i.versao_politica(),
-                TIPO_CLIENT_ORDER_ID,
-                i.client_order_id().como_str(),
-                i.estado().nome(),
-                criada,
-                exigir_simbolo_livre,
-            ],
-        )
-        .map_err(|e| {
-            duplicada(e, || {
-                format!(
-                    "intenção {} / client id {}",
-                    i.decision_id().como_str(),
-                    i.client_order_id().como_str()
-                )
-            })
-        })?;
-        let id = tx.last_insert_rowid();
+        let id = gravar_intencao(&tx, venue, i, exigir_simbolo_livre)?;
         if let Some(p) = protecao {
             tx.execute(
                 "INSERT INTO protecoes (intencao_id, stop, alvo) VALUES (?1, ?2, ?3)",
@@ -914,6 +893,244 @@ impl Banco {
         posicoes_abertas_em(&self.conn, venue, ambiente, conta, mercado)
     }
 
+    // --- futuros (R8.D2) ------------------------------------------------------------------
+
+    /// Grava o stop na corretora (STOP_MARKET `reduceOnly`) de uma entrada de futuros e o
+    /// vínculo entre os dois, numa transação só. O stop é uma intenção comum (`PREPARADA`, sem
+    /// reserva, `entrada = 0`): o envio, a reconciliação e os fills seguem o caminho de sempre, e
+    /// o fill dele fecha a posição e devolve o orçamento como uma saída.
+    ///
+    /// Recusa com `StopRecusado`, sem gravar nada, se:
+    /// - a entrada não existe, não é entrada, não é de futuros ou não tem proteção gravada;
+    /// - o stop não é STOP_MARKET `reduceOnly` no disparo da proteção, no lado que fecha a
+    ///   posição, na mesma venue, ambiente, conta, mercado e símbolo;
+    /// - a entrada ainda não teve fill, ou o stop é maior que o executado da entrada;
+    /// - a entrada já tem stop (um por entrada: retomar não cria outro).
+    pub fn inserir_stop_da_entrada(
+        &mut self,
+        venue: &str,
+        entrada: &DecisionId,
+        stop: &Intencao,
+    ) -> Res<()> {
+        let recusa = |m: String| Err(ErroArmazenamento::StopRecusado(m));
+        if stop.estado() != EstadoOrdem::Preparada {
+            return Err(ErroArmazenamento::Invalida(
+                "intenção nova deve estar em PREPARADA",
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(e) = ler_intencao_tx(&tx, entrada)? else {
+            return recusa(format!("entrada {} desconhecida", entrada.como_str()));
+        };
+        let (entrada_id, e_entrada, ei) = e;
+        if !e_entrada {
+            return recusa(format!("{} não é entrada", entrada.como_str()));
+        }
+        if ei.intencao.mercado() != Mercado::Futuros {
+            return recusa("stop na corretora só em futuros".to_owned());
+        }
+        if ei.venue != venue
+            || ei.intencao.ambiente() != stop.ambiente()
+            || ei.intencao.conta() != stop.conta()
+            || ei.intencao.mercado() != stop.mercado()
+            || ei.intencao.simbolo() != stop.simbolo()
+        {
+            return recusa("stop de outra venue, ambiente, conta, mercado ou símbolo".to_owned());
+        }
+        let protecao: Option<String> = tx
+            .query_row(
+                "SELECT stop FROM protecoes WHERE intencao_id = ?1",
+                [entrada_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(disparo_gravado) = protecao else {
+            return recusa("entrada sem proteção gravada".to_owned());
+        };
+        let disparo_gravado = texto::ler_decimal(&disparo_gravado)?;
+        match stop.tipo() {
+            TipoOrdem::StopMercado { disparo } if disparo == disparo_gravado => {}
+            TipoOrdem::StopMercado { disparo } => {
+                return recusa(format!(
+                    "disparo {disparo} diferente do stop gravado {disparo_gravado}"
+                ));
+            }
+            TipoOrdem::Mercado => return recusa("stop deve ser STOP_MARKET".to_owned()),
+        }
+        let fecha = match ei.intencao.lado() {
+            LadoOrdem::Compra => LadoOrdem::Venda,
+            LadoOrdem::Venda => LadoOrdem::Compra,
+        };
+        if stop.lado() != fecha || !stop.reduzir_apenas() {
+            return recusa("stop deve fechar a posição, com reduceOnly".to_owned());
+        }
+        let mut st = tx.prepare(
+            "SELECT qtd FROM fills WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3
+             AND mercado = ?4 AND simbolo = ?5 AND id_externo = ?6",
+        )?;
+        let mut executado = Decimal::ZERO;
+        for q in st.query_map(
+            params![
+                venue,
+                texto::ambiente(ei.intencao.ambiente()),
+                ei.intencao.conta(),
+                texto::mercado(ei.intencao.mercado()),
+                ei.intencao.simbolo().to_string(),
+                ei.intencao.client_order_id().como_str()
+            ],
+            |r| r.get::<_, String>(0),
+        )? {
+            executado = executado
+                .checked_add(texto::ler_decimal(&q?)?)
+                .ok_or_else(estouro)?;
+        }
+        drop(st);
+        if executado <= Decimal::ZERO {
+            return recusa("entrada sem fill".to_owned());
+        }
+        if stop.qtd() > executado {
+            return recusa(format!(
+                "stop de {} maior que o executado da entrada {executado}",
+                stop.qtd()
+            ));
+        }
+        let ja: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM stops_corretora WHERE entrada_id = ?1)",
+            [entrada_id],
+            |r| r.get(0),
+        )?;
+        if ja {
+            return recusa(format!("a entrada {} já tem stop", entrada.como_str()));
+        }
+        let stop_id = gravar_intencao(&tx, venue, stop, false)?;
+        tx.execute(
+            "INSERT INTO stops_corretora (entrada_id, stop_id, criado_em) VALUES (?1, ?2, ?3)",
+            params![entrada_id, stop_id, texto::instante(stop.criada_em())],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// O stop na corretora gravado para a entrada, se houver.
+    pub fn stop_da_entrada(&self, entrada: &DecisionId) -> Res<Option<IntencaoGravada>> {
+        let mut st = self.conn.prepare(
+            "SELECT s.* FROM intencoes s
+             JOIN stops_corretora v ON v.stop_id = s.id
+             JOIN intencoes e ON e.id = v.entrada_id
+             WHERE e.decision_id = ?1",
+        )?;
+        let mut linhas = st.query([entrada.como_str()])?;
+        match linhas.next()? {
+            Some(r) => Ok(Some(ler_intencao(r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Grava um pagamento de funding e o lançamento dele no razão (motivo `funding`, no ativo
+    /// do pagamento), numa transação só. O mesmo pagamento de novo não muda nada; com outros
+    /// valores, também não, e volta como [`ResultadoFunding::Divergente`].
+    pub fn registrar_funding(&mut self, f: &Funding) -> Res<ResultadoFunding> {
+        if [&f.venue, &f.conta, &f.id_externo, &f.ativo]
+            .iter()
+            .any(|s| s.trim().is_empty())
+        {
+            return Err(ErroArmazenamento::Invalida(
+                "funding com identificador vazio",
+            ));
+        }
+        let agora = texto::instante(Utc::now());
+        let amb = texto::ambiente(f.ambiente);
+        let simbolo = f.simbolo.to_string();
+        let em = texto::instante(f.em);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "INSERT INTO funding (venue, ambiente, conta, simbolo, id_externo, valor, ativo, em,
+                 registrado_em) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (venue, ambiente, conta, simbolo, em) DO NOTHING",
+            params![
+                f.venue,
+                amb,
+                f.conta,
+                simbolo,
+                f.id_externo,
+                f.valor.to_string(),
+                f.ativo,
+                em,
+                agora
+            ],
+        )?;
+        if n == 0 {
+            let (id_externo, valor, ativo): (String, String, String) = tx.query_row(
+                "SELECT id_externo, valor, ativo FROM funding
+                 WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND simbolo = ?4 AND em = ?5",
+                params![f.venue, amb, f.conta, simbolo, em],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let gravado = Funding {
+                id_externo,
+                valor: texto::ler_decimal(&valor)?,
+                ativo,
+                ..f.clone()
+            };
+            return Ok(if &gravado == f {
+                ResultadoFunding::Repetido
+            } else {
+                ResultadoFunding::Divergente { gravado }
+            });
+        }
+        if !f.valor.is_zero() {
+            tx.execute(
+                "INSERT INTO lancamentos (origem, fill_id, venue, ambiente, conta, ativo, motivo,
+                     valor, registrado_em) VALUES (?1, NULL, ?2, ?3, ?4, ?5, 'funding', ?6, ?7)",
+                params![
+                    format!("funding/{}/{amb}/{}/{simbolo}/{em}", f.venue, f.conta),
+                    f.venue,
+                    amb,
+                    f.conta,
+                    f.ativo,
+                    f.valor.to_string(),
+                    agora
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ResultadoFunding::Novo)
+    }
+
+    /// Pagamentos de funding da venue, ambiente e conta, na ordem do instante.
+    pub fn fundings(&self, venue: &str, ambiente: Ambiente, conta: &str) -> Res<Vec<Funding>> {
+        let mut st = self.conn.prepare(
+            "SELECT simbolo, id_externo, valor, ativo, em FROM funding
+             WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 ORDER BY em, id",
+        )?;
+        let linhas = st
+            .query_map(params![venue, texto::ambiente(ambiente), conta], |r| {
+                (0..5)
+                    .map(|i| r.get::<_, String>(i))
+                    .collect::<Result<Vec<_>, _>>()
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        linhas
+            .iter()
+            .map(|c| {
+                Ok(Funding {
+                    venue: venue.to_owned(),
+                    ambiente,
+                    conta: conta.to_owned(),
+                    simbolo: texto::ler_simbolo(&c[0])?,
+                    id_externo: c[1].clone(),
+                    valor: texto::ler_decimal(&c[2])?,
+                    ativo: c[3].clone(),
+                    em: texto::ler_instante(&c[4])?,
+                })
+            })
+            .collect()
+    }
+
     // --- base da perda diária (SPEC-002 P8) -------------------------------------------------
 
     /// A base da perda diária de hoje (dia UTC de `agora`) para a venue, ambiente e conta.
@@ -1096,6 +1313,11 @@ impl Banco {
         {
             return Err(ErroArmazenamento::Invalida("fill com identificador vazio"));
         }
+        if f.mercado == Mercado::Spot && !f.pnl_realizado.is_zero() {
+            return Err(ErroArmazenamento::Invalida(
+                "fill do spot com PnL realizado (só futuros têm)",
+            ));
+        }
         let agora = texto::instante(Utc::now());
         let amb = texto::ambiente(f.ambiente);
         let merc = texto::mercado(f.mercado);
@@ -1105,8 +1327,9 @@ impl Banco {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = tx.execute(
             "INSERT INTO fills (venue, ambiente, conta, mercado, simbolo, id_negocio, id_ordem,
-                 id_externo, lado, qtd, preco, comissao, ativo_comissao, em, registrado_em)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 id_externo, lado, qtd, preco, comissao, ativo_comissao, em, registrado_em,
+                 pnl_realizado)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT (venue, ambiente, conta, mercado, simbolo, id_negocio) DO NOTHING",
             params![
                 f.venue,
@@ -1124,6 +1347,7 @@ impl Banco {
                 f.ativo_comissao,
                 texto::instante(f.em),
                 agora,
+                f.pnl_realizado.to_string(),
             ],
         )?;
         if n == 0 {
@@ -1162,6 +1386,10 @@ impl Banco {
             };
             lancar(f.simbolo.base(), "negocio", base)?;
             lancar(f.simbolo.cotacao(), "negocio", cotacao)?;
+        } else if !f.pnl_realizado.is_zero() {
+            // Futuros: o negócio não move base nem cotação; o que muda o saldo de margem é o
+            // PnL realizado que a corretora informa, na moeda de cotação (USDⓈ-M).
+            lancar(f.simbolo.cotacao(), "pnl_realizado", f.pnl_realizado)?;
         }
         if f.comissao > Decimal::ZERO {
             lancar(&f.ativo_comissao, "taxa", -f.comissao)?;
@@ -1184,7 +1412,7 @@ impl Banco {
     ) -> Res<Vec<Fill>> {
         let mut st = self.conn.prepare(
             "SELECT venue, ambiente, conta, mercado, simbolo, id_negocio, id_ordem, id_externo,
-                 lado, qtd, preco, comissao, ativo_comissao, em
+                 lado, qtd, preco, comissao, ativo_comissao, em, pnl_realizado
              FROM fills WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND mercado = ?4
                  AND id_externo = ?5 ORDER BY id",
         )?;
@@ -1197,8 +1425,8 @@ impl Banco {
                 id.como_str()
             ],
             |r| {
-                let mut c = Vec::with_capacity(14);
-                for i in 0..14 {
+                let mut c = Vec::with_capacity(15);
+                for i in 0..15 {
                     c.push(r.get::<_, String>(i)?);
                 }
                 Ok(c)
@@ -1222,6 +1450,7 @@ impl Banco {
                 preco: texto::ler_decimal(&c[10])?,
                 comissao: texto::ler_decimal(&c[11])?,
                 ativo_comissao: c[12].clone(),
+                pnl_realizado: texto::ler_decimal(&c[14])?,
                 em: texto::ler_instante(&c[13])?,
             });
         }
@@ -1420,7 +1649,7 @@ impl Banco {
     ) -> Res<Vec<VendaManualLivre>> {
         let Some(p) = posicoes_abertas_em(&self.conn, venue, ambiente, conta, mercado)?
             .into_iter()
-            .find(|p| &p.simbolo == simbolo)
+            .find(|p| &p.simbolo == simbolo && p.lado == Lado::Comprado)
         else {
             return Ok(Vec::new());
         };
@@ -1694,14 +1923,15 @@ impl Banco {
         let mut st = self.conn.prepare(
             "SELECT f.venue, f.ambiente, f.conta, f.mercado, f.simbolo, f.id_negocio,
                  f.id_externo, f.lado, f.qtd, f.preco, f.comissao, f.ativo_comissao,
+                 f.pnl_realizado,
                  d.id_externo, d.lado, d.qtd, d.preco, d.comissao, d.ativo_comissao,
-                 d.registrado_em
+                 d.pnl_realizado, d.registrado_em
              FROM divergencias_fill d JOIN fills f ON f.id = d.fill_id
              ORDER BY d.id LIMIT -1 OFFSET ?1",
         )?;
         let linhas = st
             .query_map([i64::try_from(n).unwrap_or(i64::MAX)], |r| {
-                (0..19)
+                (0..21)
                     .map(|i| r.get::<_, String>(i))
                     .collect::<Result<Vec<_>, _>>()
             })?
@@ -1714,6 +1944,7 @@ impl Banco {
                 preco: texto::ler_decimal(&c[3])?,
                 comissao: texto::ler_decimal(&c[4])?,
                 ativo_comissao: c[5].clone(),
+                pnl_realizado: texto::ler_decimal(&c[6])?,
             })
         };
         linhas
@@ -1726,9 +1957,9 @@ impl Banco {
                     mercado: texto::ler_mercado(&c[3])?,
                     simbolo: texto::ler_simbolo(&c[4])?,
                     id_negocio: c[5].clone(),
-                    gravado: valores(&c[6..12])?,
-                    recebido: valores(&c[12..18])?,
-                    registrada_em: texto::ler_instante(&c[18])?,
+                    gravado: valores(&c[6..13])?,
+                    recebido: valores(&c[13..20])?,
+                    registrada_em: texto::ler_instante(&c[20])?,
                 })
             })
             .collect()
@@ -1980,6 +2211,26 @@ const SELECT_INTENCAO: &str = "SELECT id, decision_id, venue, ambiente, conta, m
     lado, tipo, disparo, qtd, reduzir_apenas, versao_politica, tipo_id_externo, id_externo,
     estado, criada_em, atualizada_em FROM intencoes";
 
+/// A intenção da decisão com o id da linha e a marca de entrada, lida na conexão (ou transação)
+/// dada.
+fn ler_intencao_tx(conn: &Connection, d: &DecisionId) -> Res<Option<(i64, bool, IntencaoGravada)>> {
+    let achada = conn
+        .query_row(
+            &format!("{SELECT_INTENCAO} WHERE decision_id = ?1"),
+            [d.como_str()],
+            |r| Ok((r.get::<_, i64>("id")?, ler_intencao(r))),
+        )
+        .optional()?;
+    let Some((id, i)) = achada else {
+        return Ok(None);
+    };
+    let entrada: bool =
+        conn.query_row("SELECT entrada FROM intencoes WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })?;
+    Ok(Some((id, entrada, i?)))
+}
+
 /// Monta a intenção de uma linha de `SELECT_INTENCAO`. Erro de leitura da coluna vem como
 /// `Err` externo (rusqlite); dado inválido vem como `Err` interno (`Corrompido`).
 fn ler_intencao(r: &Row<'_>) -> Res<IntencaoGravada> {
@@ -2146,9 +2397,11 @@ fn mudar_estado(
 /// Compara o fill repetido com o gravado (mesma chave) e grava a divergência, uma vez por versão
 /// recebida. Valores comparados como números (`0.50` = `0.5`). Devolve se gravou algo.
 fn registrar_divergencia(conn: &Connection, f: &Fill, agora: &str) -> Res<bool> {
-    let gravado: Option<(i64, String, String, String, String, String, String)> = conn
+    type Linha = (i64, String, String, String, String, String, String, String);
+    let gravado: Option<Linha> = conn
         .query_row(
-            "SELECT id, id_externo, lado, qtd, preco, comissao, ativo_comissao FROM fills
+            "SELECT id, id_externo, lado, qtd, preco, comissao, ativo_comissao, pnl_realizado
+             FROM fills
              WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND mercado = ?4 AND simbolo = ?5
                AND id_negocio = ?6",
             params![
@@ -2168,11 +2421,12 @@ fn registrar_divergencia(conn: &Connection, f: &Fill, agora: &str) -> Res<bool> 
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )
         .optional()?;
-    let Some((id, cid, lado, qtd, preco, comissao, ativo)) = gravado else {
+    let Some((id, cid, lado, qtd, preco, comissao, ativo, pnl)) = gravado else {
         return Ok(false);
     };
     let igual = cid == f.client_order_id.como_str()
@@ -2180,13 +2434,15 @@ fn registrar_divergencia(conn: &Connection, f: &Fill, agora: &str) -> Res<bool> 
         && texto::ler_decimal(&qtd)? == f.qtd
         && texto::ler_decimal(&preco)? == f.preco
         && texto::ler_decimal(&comissao)? == f.comissao
-        && ativo == f.ativo_comissao;
+        && ativo == f.ativo_comissao
+        && texto::ler_decimal(&pnl)? == f.pnl_realizado;
     if igual {
         return Ok(false);
     }
     let n = conn.execute(
         "INSERT INTO divergencias_fill (fill_id, id_externo, lado, qtd, preco, comissao,
-             ativo_comissao, registrado_em) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ativo_comissao, registrado_em, pnl_realizado)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT DO NOTHING",
         params![
             id,
@@ -2196,10 +2452,56 @@ fn registrar_divergencia(conn: &Connection, f: &Fill, agora: &str) -> Res<bool> 
             f.preco.normalize().to_string(),
             f.comissao.normalize().to_string(),
             f.ativo_comissao,
-            agora
+            agora,
+            f.pnl_realizado.normalize().to_string()
         ],
     )?;
     Ok(n > 0)
+}
+
+/// Grava a intenção (sem reserva nem proteção) e devolve o id da linha. `entrada` marca as
+/// entradas, que abrem posição.
+fn gravar_intencao(conn: &Connection, venue: &str, i: &Intencao, entrada: bool) -> Res<i64> {
+    let (tipo, disparo) = match i.tipo() {
+        TipoOrdem::Mercado => ("mercado", None),
+        TipoOrdem::StopMercado { disparo } => ("stop_mercado", Some(disparo.to_string())),
+    };
+    conn.execute(
+        "INSERT INTO intencoes (decision_id, venue, ambiente, conta, mercado, simbolo, lado,
+             tipo, disparo, qtd, reduzir_apenas, versao_politica, tipo_id_externo, id_externo,
+             estado, criada_em, atualizada_em, entrada)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16,
+             ?17)",
+        params![
+            i.decision_id().como_str(),
+            venue,
+            texto::ambiente(i.ambiente()),
+            i.conta(),
+            texto::mercado(i.mercado()),
+            i.simbolo().to_string(),
+            texto::lado(i.lado()),
+            tipo,
+            disparo,
+            i.qtd().to_string(),
+            i.reduzir_apenas(),
+            i.versao_politica(),
+            TIPO_CLIENT_ORDER_ID,
+            i.client_order_id().como_str(),
+            i.estado().nome(),
+            texto::instante(i.criada_em()),
+            entrada,
+        ],
+    )
+    .map_err(|e| {
+        duplicada(e, || {
+            format!(
+                "intenção {} / client id {}",
+                i.decision_id().como_str(),
+                i.client_order_id().como_str()
+            )
+        })
+    })?;
+    Ok(conn.last_insert_rowid())
 }
 
 /// Para chamadas sem decisão de risco (o tipo da closure que nunca roda).
@@ -2453,7 +2755,8 @@ fn posicoes_abertas_em(
         let preco = texto::ler_decimal(&c[3])?;
         let comissao = texto::ler_decimal(&c[4])?;
         let em = texto::ler_instante(&c[7])?;
-        let base_paga = c[5] == simbolo.base();
+        // Futuros: a comissão sai da margem e nunca muda o tamanho da posição.
+        let base_paga = mercado == Mercado::Spot && c[5] == simbolo.base();
         let e = por_simbolo
             .entry(c[0].clone())
             .or_insert_with(|| (simbolo, Decimal::ZERO, PorOrdem::new()));
@@ -2471,10 +2774,10 @@ fn posicoes_abertas_em(
         o.1 += qtd * preco;
     }
     let mut st = conn.prepare(
-        "SELECT i.decision_id, i.simbolo, i.id_externo, p.stop, p.alvo
+        "SELECT i.decision_id, i.simbolo, i.id_externo, p.stop, p.alvo, i.lado
          FROM intencoes i LEFT JOIN protecoes p ON p.intencao_id = i.id
          WHERE i.venue = ?1 AND i.ambiente = ?2 AND i.conta = ?3 AND i.mercado = ?4
-           AND i.entrada = 1 AND i.lado = 'compra'
+           AND i.entrada = 1
          ORDER BY i.id DESC",
     )?;
     let entradas = st
@@ -2485,6 +2788,7 @@ fn posicoes_abertas_em(
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2504,15 +2808,22 @@ fn posicoes_abertas_em(
         }
     }
     let mut abertas = Vec::new();
-    for (nome, (simbolo, qtd, por_ordem)) in por_simbolo {
-        if qtd <= Decimal::ZERO {
+    for (nome, (simbolo, liquida, por_ordem)) in por_simbolo {
+        // Saldo líquido positivo = comprada; negativo = vendida, que só existe em futuros (no
+        // spot é venda manual além da posição do robô, que não conta).
+        let (lado, qtd) = if liquida > Decimal::ZERO {
+            (Lado::Comprado, liquida)
+        } else if liquida < Decimal::ZERO && mercado.permite_vendido() {
+            (Lado::Vendido, -liquida)
+        } else {
             continue;
-        }
+        };
+        let lado_entrada = texto::lado(lado.ordem_abertura());
         let achada = entradas
             .iter()
-            .filter(|e| e.1 == nome)
+            .filter(|e| e.1 == nome && e.5 == lado_entrada)
             .find_map(|e| por_ordem.get(&e.2).map(|o| (e, o)));
-        let Some(((did, _, _, stop, alvo), (soma_qtd, soma_valor, primeiro))) = achada else {
+        let Some(((did, _, _, stop, alvo, _), (soma_qtd, soma_valor, primeiro))) = achada else {
             continue;
         };
         let protecao = match stop {
@@ -2524,6 +2835,7 @@ fn posicoes_abertas_em(
         };
         abertas.push(PosicaoAberta {
             simbolo,
+            lado,
             qtd,
             decision_id_entrada: DecisionId::novo(did.clone())?,
             entrada: *soma_valor / *soma_qtd,

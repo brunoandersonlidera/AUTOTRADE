@@ -220,6 +220,7 @@ impl<D: Exchange> Exchange for CorretoraPaper<D> {
             preco: executado,
             comissao,
             ativo_comissao: cotacao,
+            pnl_realizado: Decimal::ZERO,
             em,
         };
         e.ordens.push(ordem.clone());

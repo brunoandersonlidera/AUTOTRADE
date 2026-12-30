@@ -117,8 +117,10 @@ fn stop_futuros() -> PedidoEmissao {
 
 fn falsa() -> ExchangeFalsa {
     let f = ExchangeFalsa::nova();
+    // A posição comprada de futuros que os stops `reduceOnly` dos testes fecham (R8.D2).
     f.definir_preco(&btc(), d("50000"))
-        .definir_conta("binance", "principal");
+        .definir_conta("binance", "principal")
+        .definir_posicao_futuros(&btc(), d("1"), d("50000"));
     f
 }
 

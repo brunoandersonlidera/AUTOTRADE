@@ -4,6 +4,18 @@
 //! cada `cancelar_ordem` consome o próximo [`Cancelamento`]. Todas as chamadas são contadas por
 //! [`Metodo`], inclusive as que falham. Como na Binance, um `client_order_id` já usado é recusado
 //! (código -2010), o que torna visível no teste qualquer reenvio.
+//!
+//! **Futuros (R8.D2).** Uma posição líquida por símbolo (modo de posição única), somando os
+//! fills de futuros do robô e os manuais, com preço médio e PnL realizado em cada fill que
+//! reduz. Regras da falsa, que o adaptador real (R8.D4) precisa conferir com a corretora:
+//! - ordem `reduceOnly` (a mercado ou STOP_MARKET) que não reduz a posição atual, ou que é
+//!   maior que ela, é recusada na criação (-2022);
+//! - STOP_MARKET de futuros fica `ABERTA` e dispara pelo **preço de marcação**
+//!   ([`ExchangeFalsa::definir_preco_marcacao`]): venda quando a marcação ≤ disparo, compra
+//!   quando ≥. Executa ao último preço (ou à marcação, sem último preço), cortado ao que ainda
+//!   reduz a posição; sem nada a reduzir, expira sem fill;
+//! - funding ([`ExchangeFalsa::cobrar_funding`]) = −posição × marcação × taxa: com taxa
+//!   positiva, comprado paga e vendido recebe.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
@@ -11,13 +23,14 @@ use std::time::Duration;
 
 use autotrade_dominio::config::Timeframe;
 use autotrade_dominio::{
-    Ambiente, Candle, ClientOrderId, DateTime, Decimal, LadoOrdem, Mercado, Simbolo, TipoOrdem, Utc,
+    Ambiente, Candle, ClientOrderId, DateTime, Decimal, Funding, LadoOrdem, Mercado, Simbolo,
+    TipoOrdem, Utc,
 };
 
 use crate::Exchange;
 use crate::tipos::{
     Cursor, ErroConsulta, ErroEnvio, EstadoRemoto, Fill, OrdemAbertaConta, OrdemRemota,
-    PedidoOrdem, RegrasSimbolo, RespostaCancelamento, RespostaOrdem, Saldo,
+    PedidoOrdem, PosicaoCorretora, RegrasSimbolo, RespostaCancelamento, RespostaOrdem, Saldo,
 };
 
 /// Códigos e mensagens no estilo da Binance, para os testes do motor lerem algo realista.
@@ -25,6 +38,7 @@ const COD_FILTRO: i64 = -1013;
 const COD_DUPLICADA: i64 = -2010;
 const COD_DESCONHECIDA: i64 = -2011;
 const COD_SIMBOLO: i64 = -1121;
+const COD_REDUCE_ONLY: i64 = -2022;
 
 /// Resultado programado para a próxima `criar_ordem`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +85,9 @@ pub enum Metodo {
     Candles,
     RegrasSimbolo,
     Preco,
+    PrecoMarcacao,
+    PosicaoFuturos,
+    Fundings,
 }
 
 #[derive(Debug, Default)]
@@ -106,6 +123,14 @@ struct Estado {
     chamadas: HashMap<Metodo, usize>,
     seq_ordem: u64,
     seq_fill: u64,
+    /// Futuros: posição líquida (positiva = comprada) e preço médio, por símbolo.
+    posicoes: HashMap<Simbolo, (Decimal, Decimal)>,
+    marcacao: HashMap<Simbolo, Decimal>,
+    marcacao_falhando: u32,
+    posicoes_falhando: u32,
+    fundings_falhando: u32,
+    fundings: Vec<Funding>,
+    seq_funding: u64,
 }
 
 impl Estado {
@@ -133,6 +158,17 @@ impl Estado {
             .precos
             .get(&simbolo)
             .ok_or_else(|| Self::rejeitada(COD_SIMBOLO, "Invalid symbol."))?;
+        self.executar_a(i, qtd, preco)
+    }
+
+    /// Executa `qtd` da ordem `i` a `preco`.
+    fn executar_a(&mut self, i: usize, qtd: Decimal, preco: Decimal) -> Result<Fill, ErroEnvio> {
+        let pnl_realizado = if self.ordens[i].mercado == Mercado::Futuros {
+            let (simbolo, lado) = (self.ordens[i].simbolo.clone(), self.ordens[i].lado);
+            self.mover_posicao(&simbolo, lado, qtd, preco)
+        } else {
+            Decimal::ZERO
+        };
         self.seq_fill += 1;
         let o = &mut self.ordens[i];
         o.qtd_executada += qtd;
@@ -158,6 +194,7 @@ impl Estado {
                 .ativo_taxa
                 .clone()
                 .unwrap_or_else(|| o.simbolo.cotacao().to_owned()),
+            pnl_realizado,
             em: self.agora.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
         };
         self.fills.push(fill.clone());
@@ -187,6 +224,15 @@ impl Estado {
         {
             return Err(Self::rejeitada(COD_FILTRO, "Filter failure: LOT_SIZE"));
         }
+        if p.mercado == Mercado::Futuros
+            && p.reduzir_apenas
+            && p.qtd > self.reduzivel(&p.simbolo, p.lado)
+        {
+            return Err(Self::rejeitada(
+                COD_REDUCE_ONLY,
+                "ReduceOnly Order is rejected.",
+            ));
+        }
         self.seq_ordem += 1;
         self.ordens.push(OrdemRemota {
             client_order_id: p.client_order_id.clone(),
@@ -208,6 +254,103 @@ impl Estado {
             ordem: self.ordens[i].clone(),
             fills,
         })
+    }
+}
+
+impl Estado {
+    /// Quanto uma ordem de `lado` ainda reduz da posição de futuros do símbolo.
+    fn reduzivel(&self, simbolo: &Simbolo, lado: LadoOrdem) -> Decimal {
+        let (qtd, _) = self
+            .posicoes
+            .get(simbolo)
+            .copied()
+            .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+        match lado {
+            LadoOrdem::Venda if qtd > Decimal::ZERO => qtd,
+            LadoOrdem::Compra if qtd < Decimal::ZERO => -qtd,
+            _ => Decimal::ZERO,
+        }
+    }
+
+    /// Aplica um fill de futuros à posição do símbolo e devolve o PnL realizado: o que reduz
+    /// realiza `(preço − médio) × reduzido × sinal da posição`; o que aumenta muda o médio; o
+    /// que passa do zero abre o outro lado ao preço do fill.
+    fn mover_posicao(
+        &mut self,
+        simbolo: &Simbolo,
+        lado: LadoOrdem,
+        qtd: Decimal,
+        preco: Decimal,
+    ) -> Decimal {
+        let (atual, medio) = self
+            .posicoes
+            .get(simbolo)
+            .copied()
+            .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+        let movimento = match lado {
+            LadoOrdem::Compra => qtd,
+            LadoOrdem::Venda => -qtd,
+        };
+        let nova = atual + movimento;
+        let mesmo_lado = atual.is_zero() || (atual > Decimal::ZERO) == (movimento > Decimal::ZERO);
+        let (pnl, novo_medio) = if mesmo_lado {
+            let medio = (atual.abs() * medio + qtd * preco) / (atual.abs() + qtd);
+            (Decimal::ZERO, medio)
+        } else {
+            let reduzido = qtd.min(atual.abs());
+            let sinal = if atual > Decimal::ZERO {
+                Decimal::ONE
+            } else {
+                -Decimal::ONE
+            };
+            let pnl = (preco - medio) * reduzido * sinal;
+            let medio = if nova.is_zero() {
+                Decimal::ZERO
+            } else if (nova > Decimal::ZERO) == (atual > Decimal::ZERO) {
+                medio
+            } else {
+                preco
+            };
+            (pnl, medio)
+        };
+        self.posicoes.insert(simbolo.clone(), (nova, novo_medio));
+        pnl
+    }
+
+    /// Dispara os STOP_MARKET de futuros vivos do símbolo que a marcação alcançou.
+    fn disparar_stops(&mut self, simbolo: &Simbolo, marcacao: Decimal) -> Vec<Fill> {
+        let mut fills = Vec::new();
+        for i in 0..self.ordens.len() {
+            let o = &self.ordens[i];
+            let TipoOrdem::StopMercado { disparo } = o.tipo else {
+                continue;
+            };
+            if &o.simbolo != simbolo || o.mercado != Mercado::Futuros || !o.estado.viva() {
+                continue;
+            }
+            let alcancou = match o.lado {
+                LadoOrdem::Venda => marcacao <= disparo,
+                LadoOrdem::Compra => marcacao >= disparo,
+            };
+            if !alcancou {
+                continue;
+            }
+            let resto = o.qtd - o.qtd_executada;
+            let qtd = resto.min(self.reduzivel(simbolo, o.lado));
+            if qtd <= Decimal::ZERO {
+                self.ordens[i].estado = EstadoRemoto::Expirada;
+                continue;
+            }
+            let preco = self.precos.get(simbolo).copied().unwrap_or(marcacao);
+            if let Ok(f) = self.executar_a(i, qtd, preco) {
+                // Cortado ao que reduzia: o resto não executa mais.
+                if self.ordens[i].qtd_executada < self.ordens[i].qtd {
+                    self.ordens[i].estado = EstadoRemoto::Expirada;
+                }
+                fills.push(f);
+            }
+        }
+        fills
     }
 }
 
@@ -441,6 +584,11 @@ impl ExchangeFalsa {
             .precos
             .get(simbolo)
             .ok_or_else(|| Estado::rejeitada(COD_SIMBOLO, "Invalid symbol."))?;
+        let pnl_realizado = if mercado == Mercado::Futuros {
+            e.mover_posicao(simbolo, lado, qtd, preco)
+        } else {
+            Decimal::ZERO
+        };
         e.seq_fill += 1;
         let n = e.seq_fill;
         let fill = Fill {
@@ -458,6 +606,7 @@ impl ExchangeFalsa {
             preco,
             comissao: Decimal::ZERO,
             ativo_comissao: simbolo.cotacao().to_owned(),
+            pnl_realizado,
             em: e.agora.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
         };
         e.fills.push(fill.clone());
@@ -488,6 +637,71 @@ impl ExchangeFalsa {
         };
         e.ordens_manuais.push(o.clone());
         o
+    }
+
+    /// Posição de futuros que a conta já tem no símbolo (aberta antes, sem fill na falsa):
+    /// `qtd` positiva = comprada, negativa = vendida, ao preço médio `entrada`.
+    pub fn definir_posicao_futuros(
+        &self,
+        simbolo: &Simbolo,
+        qtd: Decimal,
+        entrada: Decimal,
+    ) -> &Self {
+        self.estado()
+            .posicoes
+            .insert(simbolo.clone(), (qtd, entrada));
+        self
+    }
+
+    /// Muda o preço de marcação do símbolo e dispara os STOP_MARKET de futuros que ele alcança
+    /// (ver o módulo). Devolve os fills dos stops disparados.
+    pub fn definir_preco_marcacao(&self, simbolo: &Simbolo, preco: Decimal) -> Vec<Fill> {
+        let mut e = self.estado();
+        e.marcacao.insert(simbolo.clone(), preco);
+        e.disparar_stops(simbolo, preco)
+    }
+
+    /// As próximas `n` consultas do preço de marcação falham.
+    pub fn falhar_precos_marcacao(&self, n: u32) -> &Self {
+        self.estado().marcacao_falhando = n;
+        self
+    }
+
+    /// As próximas `n` consultas da posição de futuros falham.
+    pub fn falhar_posicoes(&self, n: u32) -> &Self {
+        self.estado().posicoes_falhando = n;
+        self
+    }
+
+    /// As próximas `n` consultas de funding falham.
+    pub fn falhar_fundings(&self, n: u32) -> &Self {
+        self.estado().fundings_falhando = n;
+        self
+    }
+
+    /// Cobra (ou paga) o funding do símbolo no instante do relógio da falsa, sobre a posição de
+    /// futuros e a marcação: valor = −posição × marcação × taxa, na cotação. Sem posição ou sem
+    /// marcação, nada.
+    pub fn cobrar_funding(&self, simbolo: &Simbolo, taxa: Decimal) -> Option<Funding> {
+        let mut e = self.estado();
+        let (qtd, _) = e.posicoes.get(simbolo).copied()?;
+        let marcacao = e.marcacao.get(simbolo).copied()?;
+        if qtd.is_zero() {
+            return None;
+        }
+        e.seq_funding += 1;
+        let f = Funding {
+            venue: e.venue.clone(),
+            ambiente: e.ambiente,
+            conta: e.conta.clone(),
+            simbolo: simbolo.clone(),
+            id_externo: format!("fund-{}", e.seq_funding),
+            valor: -(qtd * marcacao * taxa),
+            ativo: simbolo.cotacao().to_owned(),
+            em: e.agora.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+        };
+        e.fundings.push(f.clone());
+        Some(f)
     }
 
     /// A ordem manual aberta deixa de existir (cancelada ou executada no site).
@@ -746,6 +960,56 @@ impl Exchange for ExchangeFalsa {
             .get(simbolo)
             .copied()
             .ok_or_else(|| ErroConsulta::SimboloDesconhecido(simbolo.clone()))
+    }
+
+    fn preco_marcacao(&self, simbolo: &Simbolo) -> Result<Decimal, ErroConsulta> {
+        let mut e = self.estado();
+        e.contar(Metodo::PrecoMarcacao);
+        if e.marcacao_falhando > 0 {
+            e.marcacao_falhando -= 1;
+            return Err(ErroConsulta::Indisponivel("falha programada".into()));
+        }
+        e.marcacao
+            .get(simbolo)
+            .copied()
+            .ok_or_else(|| ErroConsulta::SimboloDesconhecido(simbolo.clone()))
+    }
+
+    fn posicao_futuros(&self, simbolo: &Simbolo) -> Result<PosicaoCorretora, ErroConsulta> {
+        let mut e = self.estado();
+        e.contar(Metodo::PosicaoFuturos);
+        if e.posicoes_falhando > 0 {
+            e.posicoes_falhando -= 1;
+            return Err(ErroConsulta::Indisponivel("timeout na consulta".to_owned()));
+        }
+        let (qtd, entrada) = e
+            .posicoes
+            .get(simbolo)
+            .copied()
+            .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+        Ok(PosicaoCorretora {
+            simbolo: simbolo.clone(),
+            qtd,
+            entrada,
+        })
+    }
+
+    fn fundings(
+        &self,
+        simbolo: &Simbolo,
+        desde: DateTime<Utc>,
+    ) -> Result<Vec<Funding>, ErroConsulta> {
+        let mut e = self.estado();
+        e.contar(Metodo::Fundings);
+        if e.fundings_falhando > 0 {
+            e.fundings_falhando -= 1;
+            return Err(ErroConsulta::Indisponivel("falha programada".into()));
+        }
+        Ok(e.fundings
+            .iter()
+            .filter(|f| &f.simbolo == simbolo && f.em >= desde)
+            .cloned()
+            .collect())
     }
 }
 
@@ -1263,5 +1527,328 @@ mod testes {
         ));
         assert!(f.ordens_abertas_da_conta(&btc()).is_ok());
         assert_eq!(f.chamadas(Metodo::OrdensAbertas), 6);
+    }
+
+    // --- futuros (R8.D2) -------------------------------------------------------------------
+
+    fn futuros(id: &str, lado: LadoOrdem, qtd: &str, reduzir: bool) -> PedidoOrdem {
+        PedidoOrdem {
+            client_order_id: cid(id),
+            mercado: Mercado::Futuros,
+            simbolo: btc(),
+            lado,
+            tipo: TipoOrdem::Mercado,
+            qtd: d(qtd),
+            reduzir_apenas: reduzir,
+        }
+    }
+
+    fn stop(id: &str, lado: LadoOrdem, qtd: &str, disparo: &str) -> PedidoOrdem {
+        PedidoOrdem {
+            tipo: TipoOrdem::StopMercado {
+                disparo: d(disparo),
+            },
+            ..futuros(id, lado, qtd, true)
+        }
+    }
+
+    fn posicao(f: &ExchangeFalsa) -> (Decimal, Decimal) {
+        let p = f.posicao_futuros(&btc()).unwrap();
+        assert_eq!(p.simbolo, btc());
+        (p.qtd, p.entrada)
+    }
+
+    fn pnl(r: &RespostaOrdem) -> Decimal {
+        r.fills.iter().map(|f| f.pnl_realizado).sum()
+    }
+
+    #[test]
+    fn futuros_comprado_e_vendido_com_preco_medio_e_pnl_realizado() {
+        use LadoOrdem::{Compra, Venda};
+        let f = falsa();
+        f.definir_preco(&btc(), d("100"));
+        assert_eq!(posicao(&f), (d("0"), d("0")));
+        let r = f.criar_ordem(&futuros("a", Compra, "2", false)).unwrap();
+        assert_eq!(pnl(&r), d("0"));
+        f.definir_preco(&btc(), d("200"));
+        f.criar_ordem(&futuros("b", Compra, "2", false)).unwrap();
+        assert_eq!(posicao(&f), (d("4"), d("150")));
+        f.definir_preco(&btc(), d("210"));
+        let r = f.criar_ordem(&futuros("c", Venda, "1", false)).unwrap();
+        assert_eq!(pnl(&r), d("60"), "(210 − 150) × 1");
+        assert_eq!(posicao(&f), (d("3"), d("150")), "reduzir não muda o médio");
+        // Passa do zero: realiza os 3 e abre vendido 2 ao preço do fill.
+        f.definir_preco(&btc(), d("90"));
+        let r = f.criar_ordem(&futuros("d", Venda, "5", false)).unwrap();
+        assert_eq!(pnl(&r), d("-180"), "(90 − 150) × 3");
+        assert_eq!(posicao(&f), (d("-2"), d("90")));
+        f.definir_preco(&btc(), d("80"));
+        let r = f.criar_ordem(&futuros("e", Compra, "2", false)).unwrap();
+        assert_eq!(pnl(&r), d("20"), "vendido ganha com a queda");
+        assert_eq!(posicao(&f), (d("0"), d("0")));
+        // O fill de futuros traz o PnL; o spot não mexe na posição de futuros nem tem PnL.
+        let r = f.criar_ordem(&pedido("s", btc(), "1")).unwrap();
+        assert_eq!(pnl(&r), d("0"));
+        assert_eq!(posicao(&f), (d("0"), d("0")));
+        assert_eq!(f.fills()[2].pnl_realizado, d("60"));
+        // Venda manual em futuros também mexe na posição (a da conta é uma só).
+        f.negocio_manual_no_mercado(&btc(), Venda, d("1"), Mercado::Futuros)
+            .unwrap();
+        assert_eq!(posicao(&f), (d("-1"), d("80")));
+        assert_eq!(f.chamadas(Metodo::PosicaoFuturos), 7);
+    }
+
+    #[test]
+    fn reduce_only_que_nao_reduz_e_recusado_sem_registrar() {
+        use LadoOrdem::{Compra, Venda};
+        let f = falsa();
+        let recusada = |r: Result<RespostaOrdem, ErroEnvio>| {
+            assert_eq!(
+                r.unwrap_err(),
+                ErroEnvio::Rejeitada {
+                    codigo: -2022,
+                    motivo: "ReduceOnly Order is rejected.".into()
+                }
+            );
+        };
+        // Sem posição, nada reduz.
+        recusada(f.criar_ordem(&futuros("r1", Venda, "1", true)));
+        recusada(f.criar_ordem(&stop("r2", Venda, "1", "45000")));
+        assert!(f.ordens().is_empty());
+        f.criar_ordem(&futuros("a", Compra, "1", false)).unwrap();
+        recusada(f.criar_ordem(&futuros("r3", Compra, "1", true)));
+        recusada(f.criar_ordem(&futuros("r4", Venda, "1.5", true)));
+        recusada(f.criar_ordem(&stop("r5", Compra, "1", "55000")));
+        assert_eq!(f.ordens().len(), 1);
+        // A que reduz passa; sem reduceOnly, abrir vendido também.
+        f.criar_ordem(&futuros("v", Venda, "0.5", true)).unwrap();
+        f.criar_ordem(&futuros("w", Venda, "1.5", false)).unwrap();
+        assert_eq!(posicao(&f).0, d("-1"));
+        // Vendido: venda reduceOnly aumentaria a posição.
+        recusada(f.criar_ordem(&futuros("r6", Venda, "0.5", true)));
+        recusada(f.criar_ordem(&stop("r7", Venda, "0.5", "45000")));
+        f.criar_ordem(&futuros("x", Compra, "1", true)).unwrap();
+        assert_eq!(posicao(&f).0, d("0"));
+    }
+
+    #[test]
+    fn stop_market_dispara_pela_marcacao_e_nao_pelo_ultimo_preco() {
+        use LadoOrdem::{Compra, Venda};
+        let f = falsa();
+        f.definir_preco(&btc(), d("100"));
+        f.criar_ordem(&futuros("a", Compra, "1", false)).unwrap();
+        let r = f.criar_ordem(&stop("s", Venda, "1", "95")).unwrap();
+        assert_eq!(r.ordem.estado, EstadoRemoto::Aberta);
+        assert!(r.fills.is_empty());
+        // O último preço cai abaixo do disparo: nada (o stop olha a marcação).
+        f.definir_preco(&btc(), d("90"));
+        assert!(f.definir_preco_marcacao(&btc(), d("95.01")).is_empty());
+        assert_eq!(f.ordens()[1].estado, EstadoRemoto::Aberta);
+        let fills = f.definir_preco_marcacao(&btc(), d("95"));
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].client_order_id, cid("s"));
+        assert_eq!(fills[0].preco, d("90"), "executa ao último preço");
+        assert_eq!(fills[0].pnl_realizado, d("-10"));
+        assert_eq!(f.ordens()[1].estado, EstadoRemoto::Preenchida);
+        assert_eq!(posicao(&f).0, d("0"));
+        assert!(
+            f.definir_preco_marcacao(&btc(), d("1")).is_empty(),
+            "uma vez só"
+        );
+        // Vendido: o stop é de compra e dispara com a marcação ≥ disparo.
+        f.definir_preco(&btc(), d("100"));
+        f.criar_ordem(&futuros("b", Venda, "2", false)).unwrap();
+        f.criar_ordem(&stop("t", Compra, "2", "105")).unwrap();
+        assert!(f.definir_preco_marcacao(&btc(), d("104.99")).is_empty());
+        let fills = f.definir_preco_marcacao(&btc(), d("105"));
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].lado, Compra);
+        assert_eq!(fills[0].pnl_realizado, d("0"), "último preço 100 = entrada");
+        assert_eq!(posicao(&f).0, d("0"));
+        // Stop do spot não dispara pela marcação.
+        let mut p = pedido("sp", btc(), "1");
+        p.lado = Venda;
+        p.tipo = TipoOrdem::StopMercado { disparo: d("95") };
+        f.criar_ordem(&p).unwrap();
+        assert!(f.definir_preco_marcacao(&btc(), d("1")).is_empty());
+        assert_eq!(f.ordens().last().unwrap().estado, EstadoRemoto::Aberta);
+    }
+
+    #[test]
+    fn stop_disparado_e_cortado_ao_que_reduz_ou_expira_sem_posicao() {
+        use LadoOrdem::{Compra, Venda};
+        let f = falsa();
+        f.definir_preco(&btc(), d("100"));
+        f.criar_ordem(&futuros("a", Compra, "1", false)).unwrap();
+        f.criar_ordem(&stop("s", Venda, "1", "95")).unwrap();
+        // O operador vende 0,4 à mão: o stop só fecha o 0,6 que sobrou.
+        f.negocio_manual_no_mercado(&btc(), Venda, d("0.4"), Mercado::Futuros)
+            .unwrap();
+        let fills = f.definir_preco_marcacao(&btc(), d("94"));
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].qtd, d("0.6"));
+        let o = &f.ordens()[1];
+        assert_eq!(
+            (o.qtd_executada, o.estado),
+            (d("0.6"), EstadoRemoto::Expirada)
+        );
+        assert_eq!(posicao(&f).0, d("0"), "nunca abre o outro lado");
+        // Posição zerada à mão antes do disparo: expira sem fill.
+        f.criar_ordem(&futuros("b", Compra, "1", false)).unwrap();
+        f.criar_ordem(&stop("t", Venda, "1", "95")).unwrap();
+        f.negocio_manual_no_mercado(&btc(), Venda, d("1"), Mercado::Futuros)
+            .unwrap();
+        assert!(f.definir_preco_marcacao(&btc(), d("90")).is_empty());
+        let o = f.ordens().last().unwrap().clone();
+        assert_eq!(
+            (o.qtd_executada, o.estado),
+            (d("0"), EstadoRemoto::Expirada)
+        );
+        assert_eq!(posicao(&f).0, d("0"));
+        // Cancelado antes do disparo, não dispara.
+        f.criar_ordem(&futuros("c", Compra, "1", false)).unwrap();
+        f.criar_ordem(&stop("u", Venda, "1", "95")).unwrap();
+        f.cancelar_ordem(&btc(), &cid("u")).unwrap();
+        assert!(f.definir_preco_marcacao(&btc(), d("90")).is_empty());
+        assert_eq!(posicao(&f).0, d("1"));
+        assert_eq!(f.ordens_abertas(&btc()).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn funding_sai_da_posicao_e_da_marcacao() {
+        use LadoOrdem::{Compra, Venda};
+        let f = falsa();
+        let t = |h: i64| DateTime::<Utc>::UNIX_EPOCH + chrono_horas(h);
+        f.definir_preco(&btc(), d("100"))
+            .definir_preco(&eth(), d("10"));
+        assert_eq!(f.cobrar_funding(&btc(), d("0.0001")), None, "sem posição");
+        f.criar_ordem(&futuros("a", Compra, "2", false)).unwrap();
+        assert_eq!(f.cobrar_funding(&btc(), d("0.0001")), None, "sem marcação");
+        f.definir_preco_marcacao(&btc(), d("100"));
+        f.definir_agora(t(0));
+        let pago = f.cobrar_funding(&btc(), d("0.0001")).unwrap();
+        assert_eq!(pago.valor, d("-0.02"), "comprado paga com taxa positiva");
+        assert_eq!((pago.ativo.as_str(), pago.em), ("USDT", t(0)));
+        assert_eq!(pago.id_externo, "fund-1");
+        f.criar_ordem(&futuros("b", Venda, "5", false)).unwrap();
+        f.definir_preco_marcacao(&btc(), d("110"));
+        f.definir_agora(t(8));
+        let recebido = f.cobrar_funding(&btc(), d("0.0001")).unwrap();
+        assert_eq!(recebido.valor, d("0.033"), "vendido 3 recebe");
+        let negativa = f.cobrar_funding(&btc(), d("-0.0002")).unwrap();
+        assert_eq!(negativa.valor, d("-0.066"), "taxa negativa: vendido paga");
+        assert_eq!(f.fundings(&btc(), t(0)).unwrap().len(), 3);
+        assert_eq!(f.fundings(&btc(), t(8)).unwrap(), vec![recebido, negativa]);
+        assert!(f.fundings(&eth(), t(0)).unwrap().is_empty());
+        f.falhar_fundings(1);
+        assert!(matches!(
+            f.fundings(&btc(), t(0)),
+            Err(ErroConsulta::Indisponivel(_))
+        ));
+        assert_eq!(f.fundings(&btc(), t(0)).unwrap().len(), 3);
+        assert_eq!(f.chamadas(Metodo::Fundings), 5);
+    }
+
+    #[test]
+    fn marcacao_e_posicao_com_falhas_programadas() {
+        let f = falsa();
+        assert_eq!(
+            f.preco_marcacao(&btc()),
+            Err(ErroConsulta::SimboloDesconhecido(btc()))
+        );
+        f.definir_preco_marcacao(&btc(), d("123.4"));
+        f.falhar_precos_marcacao(1).falhar_posicoes(1);
+        assert!(matches!(
+            f.preco_marcacao(&btc()),
+            Err(ErroConsulta::Indisponivel(_))
+        ));
+        assert_eq!(f.preco_marcacao(&btc()), Ok(d("123.4")));
+        assert!(matches!(
+            f.posicao_futuros(&btc()),
+            Err(ErroConsulta::Indisponivel(_))
+        ));
+        assert_eq!(posicao(&f), (d("0"), d("0")));
+        assert_eq!(f.chamadas(Metodo::PrecoMarcacao), 3);
+        assert_eq!(f.chamadas(Metodo::PosicaoFuturos), 2);
+        // A falha da marcação não toca o último preço, nem a das posições as consultas de ordem.
+        assert_eq!(f.preco(&btc()), Ok(d("50000")));
+        // Posição que a conta já tinha: lida como está, e o reduceOnly a respeita.
+        f.definir_posicao_futuros(&btc(), d("-0.3"), d("51000"));
+        assert_eq!(posicao(&f), (d("-0.3"), d("51000")));
+        assert!(
+            f.criar_ordem(&futuros("r", LadoOrdem::Compra, "0.31", true))
+                .is_err()
+        );
+        let r = f
+            .criar_ordem(&futuros("c", LadoOrdem::Compra, "0.3", true))
+            .unwrap();
+        assert_eq!(pnl(&r), d("300"), "(50000 − 51000) × 0,3 × −1");
+        assert_eq!(posicao(&f), (d("0"), d("0")));
+    }
+
+    fn chrono_horas(h: i64) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::try_from(h).unwrap() * 3600)
+    }
+
+    /// Só o obrigatório do trait: as consultas de futuros caem no padrão.
+    struct SoSpot(ExchangeFalsa);
+
+    impl Exchange for SoSpot {
+        fn criar_ordem(&self, p: &PedidoOrdem) -> Result<RespostaOrdem, ErroEnvio> {
+            self.0.criar_ordem(p)
+        }
+        fn consultar_ordem_por_client_id(
+            &self,
+            s: &Simbolo,
+            c: &ClientOrderId,
+        ) -> Result<Option<OrdemRemota>, ErroConsulta> {
+            self.0.consultar_ordem_por_client_id(s, c)
+        }
+        fn ordens_abertas(&self, s: &Simbolo) -> Result<Vec<OrdemRemota>, ErroConsulta> {
+            self.0.ordens_abertas(s)
+        }
+        fn negocios(&self, s: &Simbolo, c: &Cursor) -> Result<Vec<Fill>, ErroConsulta> {
+            self.0.negocios(s, c)
+        }
+        fn saldos(&self) -> Result<Vec<Saldo>, ErroConsulta> {
+            self.0.saldos()
+        }
+        fn cancelar_ordem(
+            &self,
+            s: &Simbolo,
+            c: &ClientOrderId,
+        ) -> Result<RespostaCancelamento, ErroEnvio> {
+            self.0.cancelar_ordem(s, c)
+        }
+        fn candles(
+            &self,
+            s: &Simbolo,
+            t: Timeframe,
+            l: usize,
+        ) -> Result<Vec<Candle>, ErroConsulta> {
+            self.0.candles(s, t, l)
+        }
+        fn regras_simbolo(&self, s: &Simbolo) -> Result<RegrasSimbolo, ErroConsulta> {
+            self.0.regras_simbolo(s)
+        }
+        fn preco(&self, s: &Simbolo) -> Result<Decimal, ErroConsulta> {
+            self.0.preco(s)
+        }
+    }
+
+    #[test]
+    fn consultas_de_futuros_sem_implementacao_sao_erro_e_nao_zero() {
+        let x = SoSpot(falsa());
+        x.0.definir_preco_marcacao(&btc(), d("1"));
+        let nao = |r: Result<(), ErroConsulta>, o_que: &str| {
+            assert_eq!(r, Err(ErroConsulta::NaoSuportada(o_que.to_owned())));
+        };
+        nao(x.preco_marcacao(&btc()).map(drop), "preço de marcação");
+        nao(x.posicao_futuros(&btc()).map(drop), "posição de futuros");
+        nao(
+            x.fundings(&btc(), DateTime::<Utc>::UNIX_EPOCH).map(drop),
+            "funding",
+        );
+        assert_eq!(x.0.chamadas(Metodo::PrecoMarcacao), 0);
     }
 }

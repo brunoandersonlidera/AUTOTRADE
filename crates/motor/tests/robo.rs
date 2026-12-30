@@ -1249,7 +1249,9 @@ fn ordem_aberta_e_acompanhada_ate_preencher_e_so_na_sua_venue() {
         versao_politica: "1".into(),
         reserva: None,
     };
-    // stop na corretora (futuros, reduzir_apenas): a falsa o deixa ABERTA
+    // stop na corretora (futuros, reduzir_apenas): a falsa o deixa ABERTA. A conta tem a
+    // posição comprada que ele fecha (reduceOnly, R8.D2).
+    f.definir_posicao_futuros(&btc(), d("1"), d("100"));
     let r = emitir(&mut b, &f, "binance", &pedido, depois(0)).unwrap();
     let did = did_de(&r);
     assert_eq!(estado(&b, &did), EstadoOrdem::Aberta);

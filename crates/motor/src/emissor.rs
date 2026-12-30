@@ -41,6 +41,8 @@ pub enum Finalidade {
     Entrada,
     Saida,
     Stop,
+    /// STOP_MARKET `reduceOnly` deixado na corretora por uma entrada de futuros (R8.D2).
+    StopCorretora,
 }
 
 impl Finalidade {
@@ -49,6 +51,7 @@ impl Finalidade {
             Finalidade::Entrada => "entrada",
             Finalidade::Saida => "saida",
             Finalidade::Stop => "stop",
+            Finalidade::StopCorretora => "stop_corretora",
         }
     }
 }
@@ -117,6 +120,27 @@ pub fn client_order_id(d: &DecisionId) -> Result<ClientOrderId, ErroMotor> {
     }
     s.truncate(TAMANHO_CLIENT_ID);
     Ok(ClientOrderId::novo(s)?)
+}
+
+/// A decisão do stop na corretora de uma entrada de futuros (R8.D2): a mesma decisão (conta,
+/// símbolo, candle), no lado que fecha a posição e com a finalidade `stop_corretora`. O
+/// `decision_id` e o client id saem dela como de qualquer decisão, então a mesma entrada dá
+/// sempre o mesmo stop: depois de uma queda, o robô acha o stop já gravado em vez de criar outro.
+/// Só para entradas de futuros.
+pub fn decisao_stop_corretora(entrada: &Decisao) -> Result<Decisao, ErroMotor> {
+    if entrada.finalidade != Finalidade::Entrada || entrada.mercado != Mercado::Futuros {
+        return Err(ErroMotor::DecisaoInvalida(
+            "stop na corretora só de entrada de futuros".to_owned(),
+        ));
+    }
+    Ok(Decisao {
+        lado: match entrada.lado {
+            LadoOrdem::Compra => LadoOrdem::Venda,
+            LadoOrdem::Venda => LadoOrdem::Compra,
+        },
+        finalidade: Finalidade::StopCorretora,
+        ..entrada.clone()
+    })
 }
 
 /// Tudo o que o emissor precisa para uma ordem.
