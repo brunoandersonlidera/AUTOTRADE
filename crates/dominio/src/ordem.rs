@@ -144,8 +144,10 @@ impl DecisionId {
     }
 }
 
-/// `clientOrderId` enviado à corretora. Regra provisória (1–36 caracteres em
-/// `A-Z a-z 0-9 . _ : / -`); o formato exato da Binance é conferido na doc oficial na R4.D3.
+/// `clientOrderId` enviado à corretora: 1–36 caracteres em `A-Z a-z 0-9 . _ : / -`, a regra
+/// `^[\.A-Z\:/a-z0-9_-]{1,36}$` da doc oficial de futuros USDⓈ-M da Binance (conferida em
+/// 29/12/2026; a doc do spot não publica regex, só a unicidade entre ordens abertas). Os ids
+/// derivados pelo emissor usam só `[a-z0-9-]` (R4.D3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct ClientOrderId(String);
 

@@ -10,7 +10,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use autotrade_dominio::config::Timeframe;
-use autotrade_dominio::{Candle, ClientOrderId, DateTime, Decimal, Simbolo, TipoOrdem, Utc};
+use autotrade_dominio::{
+    Ambiente, Candle, ClientOrderId, DateTime, Decimal, Simbolo, TipoOrdem, Utc,
+};
 
 use crate::Exchange;
 use crate::tipos::{
@@ -70,6 +72,7 @@ pub enum Metodo {
 struct Estado {
     agora: Option<DateTime<Utc>>,
     venue: String,
+    ambiente: Ambiente,
     conta: String,
     taxa: Decimal,
     fila_criar: VecDeque<Comportamento>,
@@ -124,6 +127,7 @@ impl Estado {
         };
         let fill = Fill {
             venue: self.venue.clone(),
+            ambiente: self.ambiente,
             conta: self.conta.clone(),
             mercado: o.mercado,
             simbolo: o.simbolo.clone(),
@@ -201,7 +205,7 @@ impl Default for ExchangeFalsa {
 }
 
 impl ExchangeFalsa {
-    /// Corretora vazia: venue `falsa`, conta `teste`, taxa zero, relógio em 1970-01-01.
+    /// Corretora vazia: venue `falsa`, ambiente demo, conta `teste`, taxa zero, relógio em 1970-01-01.
     pub fn nova() -> Self {
         ExchangeFalsa {
             estado: Mutex::new(Estado {
@@ -288,6 +292,12 @@ impl ExchangeFalsa {
 
     pub fn definir_agora(&self, agora: DateTime<Utc>) -> &Self {
         self.estado().agora = Some(agora);
+        self
+    }
+
+    /// Ambiente gravado nos fills (padrão: demo).
+    pub fn definir_ambiente(&self, ambiente: Ambiente) -> &Self {
+        self.estado().ambiente = ambiente;
         self
     }
 

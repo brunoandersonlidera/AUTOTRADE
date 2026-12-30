@@ -10,11 +10,27 @@ fn raiz() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn pasta_temporaria(nome: &str) -> PathBuf {
+/// Pasta temporária do teste, apagada ao fim (também se o teste falhar).
+struct Pasta(PathBuf);
+
+impl std::ops::Deref for Pasta {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for Pasta {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pasta_temporaria(nome: &str) -> Pasta {
     let p = std::env::temp_dir().join(format!("autotrade-teste-{}-{nome}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
-    p
+    Pasta(p)
 }
 
 fn autotrade(pasta: &PathBuf, args: &[&str]) -> Output {

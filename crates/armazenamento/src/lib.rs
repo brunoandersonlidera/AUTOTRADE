@@ -17,8 +17,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use autotrade_dominio::{
-    Ambiente, ClientOrderId, DateTime, Decimal, DecisionId, ErroDominio, EstadoOrdem, Intencao,
-    LadoOrdem, Mercado, NovaIntencao, Simbolo, TipoOrdem, Transicao, Utc,
+    Ambiente, ClientOrderId, DateTime, Decimal, DecisionId, ErroDominio, EstadoOrdem, Fill,
+    Intencao, LadoOrdem, Mercado, NovaIntencao, TipoOrdem, Transicao, Utc,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
@@ -128,28 +128,6 @@ pub struct OrdemGravada {
     pub id_ordem_corretora: Option<String>,
     pub qtd_executada: Decimal,
     pub atualizada_em: DateTime<Utc>,
-}
-
-/// Negócio a registrar (contrato `Fill` da SPEC-004). Chave de deduplicação: venue, ambiente,
-/// conta, mercado, símbolo e `id_negocio`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NovoFill {
-    pub venue: String,
-    pub ambiente: Ambiente,
-    pub conta: String,
-    pub mercado: Mercado,
-    pub simbolo: Simbolo,
-    pub id_negocio: String,
-    /// Id da ordem na corretora.
-    pub id_ordem: String,
-    /// `client_order_id` da ordem (texto genérico).
-    pub id_externo: String,
-    pub lado: LadoOrdem,
-    pub qtd: Decimal,
-    pub preco: Decimal,
-    pub comissao: Decimal,
-    pub ativo_comissao: String,
-    pub em: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,7 +558,7 @@ impl Banco {
     /// Lançamentos: no spot, base ± qtd e cotação ∓ qtd × preço (motivo `negocio`); em
     /// qualquer mercado, a comissão sai do ativo dela (motivo `taxa`, R10). O resultado de
     /// futuros (margem, PnL) chega na R8.
-    pub fn registrar_fill(&mut self, f: &NovoFill) -> Res<bool> {
+    pub fn registrar_fill(&mut self, f: &Fill) -> Res<bool> {
         if f.qtd <= Decimal::ZERO || f.preco <= Decimal::ZERO || f.comissao < Decimal::ZERO {
             return Err(ErroArmazenamento::Invalida(
                 "fill com quantidade ou preço ≤ 0, ou comissão negativa",
@@ -618,7 +596,7 @@ impl Banco {
                 simbolo,
                 f.id_negocio,
                 f.id_ordem,
-                f.id_externo,
+                f.client_order_id.como_str(),
                 texto::lado(f.lado),
                 f.qtd.to_string(),
                 f.preco.to_string(),
@@ -668,24 +646,42 @@ impl Banco {
         Ok(true)
     }
 
-    /// Fills da ordem com este id externo, na ordem de registro.
-    pub fn fills_da_ordem(&self, venue: &str, conta: &str, id_externo: &str) -> Res<Vec<NovoFill>> {
+    /// Fills da ordem com este client id, na ordem de registro. A chave inclui ambiente e
+    /// mercado: demo e produção nunca se misturam.
+    pub fn fills_da_ordem(
+        &self,
+        venue: &str,
+        ambiente: Ambiente,
+        conta: &str,
+        mercado: Mercado,
+        id: &ClientOrderId,
+    ) -> Res<Vec<Fill>> {
         let mut st = self.conn.prepare(
             "SELECT venue, ambiente, conta, mercado, simbolo, id_negocio, id_ordem, id_externo,
                  lado, qtd, preco, comissao, ativo_comissao, em
-             FROM fills WHERE venue = ?1 AND conta = ?2 AND id_externo = ?3 ORDER BY id",
+             FROM fills WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3 AND mercado = ?4
+                 AND id_externo = ?5 ORDER BY id",
         )?;
-        let linhas = st.query_map(params![venue, conta, id_externo], |r| {
-            let mut c = Vec::with_capacity(14);
-            for i in 0..14 {
-                c.push(r.get::<_, String>(i)?);
-            }
-            Ok(c)
-        })?;
+        let linhas = st.query_map(
+            params![
+                venue,
+                texto::ambiente(ambiente),
+                conta,
+                texto::mercado(mercado),
+                id.como_str()
+            ],
+            |r| {
+                let mut c = Vec::with_capacity(14);
+                for i in 0..14 {
+                    c.push(r.get::<_, String>(i)?);
+                }
+                Ok(c)
+            },
+        )?;
         let mut v = Vec::new();
         for l in linhas {
             let c = l?;
-            v.push(NovoFill {
+            v.push(Fill {
                 venue: c[0].clone(),
                 ambiente: texto::ler_ambiente(&c[1])?,
                 conta: c[2].clone(),
@@ -693,7 +689,8 @@ impl Banco {
                 simbolo: texto::ler_simbolo(&c[4])?,
                 id_negocio: c[5].clone(),
                 id_ordem: c[6].clone(),
-                id_externo: c[7].clone(),
+                client_order_id: ClientOrderId::novo(c[7].as_str())
+                    .map_err(|e| ErroArmazenamento::Corrompido(e.to_string()))?,
                 lado: texto::ler_lado(&c[8])?,
                 qtd: texto::ler_decimal(&c[9])?,
                 preco: texto::ler_decimal(&c[10])?,

@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
+pub use autotrade_dominio::Fill;
 use autotrade_dominio::{
-    ClientOrderId, DateTime, Decimal, EstadoOrdem, Intencao, LadoOrdem, Mercado, Simbolo,
-    TipoOrdem, Utc,
+    ClientOrderId, Decimal, EstadoOrdem, Intencao, LadoOrdem, Mercado, Simbolo, TipoOrdem,
 };
 
 /// O que vai para a corretora ao criar uma ordem. Sai de uma [`Intencao`] já persistida.
@@ -89,27 +89,6 @@ pub struct RespostaOrdem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RespostaCancelamento {
     pub ordem: OrdemRemota,
-}
-
-/// Negócio executado (contrato `Fill` da SPEC-004).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fill {
-    /// Corretora ou rede.
-    pub venue: String,
-    pub conta: String,
-    pub mercado: Mercado,
-    pub simbolo: Simbolo,
-    /// Id da ordem na corretora.
-    pub id_ordem: String,
-    pub client_order_id: ClientOrderId,
-    /// Id do negócio na corretora; com venue, conta e mercado forma a chave de deduplicação.
-    pub id_negocio: String,
-    pub lado: LadoOrdem,
-    pub qtd: Decimal,
-    pub preco: Decimal,
-    pub comissao: Decimal,
-    pub ativo_comissao: String,
-    pub em: DateTime<Utc>,
 }
 
 /// Ponto de leitura dos negócios.

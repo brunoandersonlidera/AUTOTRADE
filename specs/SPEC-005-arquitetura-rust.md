@@ -59,14 +59,19 @@ pub trait Estrategia {
     fn sinais(&self, candles: &[Candle]) -> Result<Vec<SaidaSinal>, ErroEstrategia>; // sinal, permite_long, permite_short
 }
 
-pub trait Exchange {
+pub trait Exchange {          // crate autotrade-exchange (R4.D1); Fill vem do domínio
     fn criar_ordem(&self, pedido: &PedidoOrdem) -> Result<RespostaOrdem, ErroEnvio>;
-    fn consultar_por_client_id(&self, simbolo: &Simbolo, client_id: &str) -> Result<Option<OrdemRemota>, ErroConsulta>;
+    fn consultar_ordem_por_client_id(&self, simbolo: &Simbolo, id: &ClientOrderId) -> Result<Option<OrdemRemota>, ErroConsulta>;
     fn ordens_abertas(&self, simbolo: &Simbolo) -> Result<Vec<OrdemRemota>, ErroConsulta>;
-    fn negocios(&self, simbolo: &Simbolo, desde: Cursor) -> Result<Vec<Fill>, ErroConsulta>;
-    fn cancelar_ordem(&self, simbolo: &Simbolo, client_id: &str) -> Result<RespostaCancelamento, ErroEnvio>;
-    // + dados de mercado: candles, regras do símbolo, saldos
+    fn negocios(&self, simbolo: &Simbolo, desde: &Cursor) -> Result<Vec<Fill>, ErroConsulta>;
+    fn saldos(&self) -> Result<Vec<Saldo>, ErroConsulta>;
+    fn cancelar_ordem(&self, simbolo: &Simbolo, id: &ClientOrderId) -> Result<RespostaCancelamento, ErroEnvio>;
+    fn candles(&self, simbolo: &Simbolo, timeframe: Timeframe, limite: usize) -> Result<Vec<Candle>, ErroConsulta>;
+    fn regras_simbolo(&self, simbolo: &Simbolo) -> Result<RegrasSimbolo, ErroConsulta>;
 }
+// Cursor { Inicio, AposNegocio(id_negocio) }
+// ErroConsulta { Indisponivel, LimiteTaxa, CursorInvalido, SimboloDesconhecido } — consulta que
+// falha é inconclusiva, nunca "não existe".
 
 pub enum ErroEnvio {
     Rejeitada { codigo: i64, motivo: String }, // definitivo → REJEITADA

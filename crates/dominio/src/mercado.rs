@@ -42,9 +42,10 @@ impl FromStr for Mercado {
 }
 
 /// Ambiente da corretora. O padrão do projeto é `Demo` (testnet/demo da Binance).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Ambiente {
+    #[default]
     Demo,
     Producao,
 }

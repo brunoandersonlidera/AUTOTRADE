@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use autotrade_dominio::{Ambiente, LadoOrdem, Mercado, NovaIntencao, TipoOrdem};
+use autotrade_dominio::{Ambiente, LadoOrdem, Mercado, NovaIntencao, Simbolo, TipoOrdem};
 use chrono::TimeZone;
 
 use super::*;
@@ -44,6 +44,10 @@ fn btc() -> Simbolo {
     Simbolo::novo("BTC", "USDT").unwrap()
 }
 
+fn cid1() -> ClientOrderId {
+    ClientOrderId::novo("c1").unwrap()
+}
+
 fn did(s: &str) -> DecisionId {
     DecisionId::novo(s).unwrap()
 }
@@ -76,8 +80,8 @@ fn reserva(valor: &str) -> NovaReserva {
     }
 }
 
-fn fill(id_negocio: &str, lado: LadoOrdem, qtd: &str, preco: &str) -> NovoFill {
-    NovoFill {
+fn fill(id_negocio: &str, lado: LadoOrdem, qtd: &str, preco: &str) -> Fill {
+    Fill {
         venue: "binance".into(),
         ambiente: Ambiente::Demo,
         conta: "principal".into(),
@@ -85,7 +89,7 @@ fn fill(id_negocio: &str, lado: LadoOrdem, qtd: &str, preco: &str) -> NovoFill {
         simbolo: btc(),
         id_negocio: id_negocio.into(),
         id_ordem: "o-1".into(),
-        id_externo: "c1".into(),
+        client_order_id: ClientOrderId::novo("c1").unwrap(),
         lado,
         qtd: d(qtd),
         preco: d(preco),
@@ -475,14 +479,51 @@ fn fill_repetido_conta_uma_vez() {
     assert_eq!(b.total_fills().unwrap(), 1);
     assert_eq!(b.lancamentos().unwrap().len(), 2);
     assert_eq!(
-        b.fills_da_ordem("binance", "principal", "c1").unwrap(),
+        b.fills_da_ordem(
+            "binance",
+            Ambiente::Demo,
+            "principal",
+            Mercado::Spot,
+            &cid1()
+        )
+        .unwrap(),
         vec![f.clone()]
     );
+    // A busca não mistura ambiente nem mercado.
+    let mut prod = f.clone();
+    prod.ambiente = Ambiente::Producao;
+    assert!(b.registrar_fill(&prod).unwrap());
+    let mut fut = f.clone();
+    fut.mercado = Mercado::Futuros;
+    assert!(b.registrar_fill(&fut).unwrap());
+    assert_eq!(
+        b.fills_da_ordem(
+            "binance",
+            Ambiente::Producao,
+            "principal",
+            Mercado::Spot,
+            &cid1()
+        )
+        .unwrap(),
+        vec![prod]
+    );
+    assert_eq!(
+        b.fills_da_ordem(
+            "binance",
+            Ambiente::Demo,
+            "principal",
+            Mercado::Futuros,
+            &cid1()
+        )
+        .unwrap(),
+        vec![fut]
+    );
+    assert_eq!(b.total_fills().unwrap(), 3);
     // Mesmo id de negócio em outra conta é outro negócio.
     let mut g = f.clone();
     g.conta = "secundaria".into();
     assert!(b.registrar_fill(&g).unwrap());
-    assert_eq!(b.total_fills().unwrap(), 2);
+    assert_eq!(b.total_fills().unwrap(), 4);
 }
 
 #[test]
