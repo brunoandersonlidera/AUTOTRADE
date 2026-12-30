@@ -21,8 +21,8 @@ funções; serve só como referência para conferir que o Rust calcula exatament
 |---|---|
 | R0: workspace Cargo e arquivos de paridade | ✅ pronto |
 | R1: domínio (mercado, candle, ordem, configuração, credenciais) | ✅ pronto |
-| R2: indicadores EMA/SMA e estratégia EMA Cross, idênticos ao Python | 🔎 quase pronta (um teste a mais pedido) |
-| R3: backtest e comando `autotrade backtest` | ⏳ próxima |
+| R2: indicadores EMA/SMA e estratégia EMA Cross, idênticos ao Python | ✅ pronto |
+| R3: backtest e comando `autotrade backtest` | 🔨 em andamento |
 | R4–R7: ordens com recuperação, risco, Binance Spot, motor ao vivo (Marco A) | ⏳ |
 | R8: futuros USDⓈ-M · R9: fechamento | ⏳ |
 | W0–W6: Web3 (leitura, corretoras descentralizadas, transferências) | 📝 proposta, depois da R7 |
