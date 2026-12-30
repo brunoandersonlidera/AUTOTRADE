@@ -78,6 +78,11 @@ stateDiagram-v2
   ordem anterior é desconhecido e uma nova entrada poderia dobrar a posição. Saídas e stops
   seguem. (Decisão do revisor, 30/12/2026.)
 
+- R17. Uma intenção `PREPARADA` (nada foi à rede) pode ir para `CANCELADA` quando o laço a
+  descarta por estar velha (o candle da decisão já passou do prazo configurado). A transição
+  libera a reserva inteira e é gravada com motivo. Só vale a partir de `PREPARADA`; depois de
+  `EM_ENVIO`, nunca. (Decisão do revisor, 30/12/2026, pedida na entrega R5.D3; implementar na R7.)
+
 ## Critérios de aceite (testes com exchange falsa)
 1. Timeout após aceite + reinício → 1 envio, 1 posição, reserva preservada até confirmação.
 2. Evento repetido → 1 contabilização.

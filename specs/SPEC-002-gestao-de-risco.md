@@ -25,3 +25,16 @@
 ## Critérios de aceite dos pendentes
 - Duas solicitações de 60 com orçamento 100 não reservam 120 (inclusive concorrentes).
 - Falha entre reserva e envio não perde nem duplica a reserva.
+
+## Decisões do revisor (30/12/2026, revisão R5)
+- P7. O **orçamento** limita a exposição comprometida: o restante das reservas ativas **mais** o
+  valor convertido de posições ainda abertas. A parte convertida só volta ao orçamento quando a
+  posição é encerrada (fills de saída ou stop), na proporção da quantidade encerrada. Sem isso,
+  com orçamento 100, uma entrada de 60 preenchida liberaria espaço para outra de 60, e assim por
+  diante.
+- P8. A base da **perda diária** (`capital_inicio` do dia UTC) DEVE ser gravada no banco, por
+  venue, ambiente e conta. Reiniciar o robô no mesmo dia não pode trocar a base pelo capital do
+  momento (a referência Python grava em `estado/`).
+- Aceites novos: com orçamento 100, entrada de 60 preenchida + nova entrada de 60 → recusada;
+  depois da saída preenchida → aceita. Perda de 6 % no dia, reinício (nova conexão) → entrada
+  continua bloqueada.
