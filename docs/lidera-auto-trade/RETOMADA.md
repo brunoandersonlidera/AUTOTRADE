@@ -2,6 +2,26 @@
 
 Registro para a próxima sessão. Confira o diff real antes de confiar nestas notas.
 
+## 30/12/2026 — dev: R2 (EM REVISÃO)
+
+**Contexto**: publicado no GitHub (público, MIT) em `bffdc7e`, por HTTPS; e-mail de autor é o
+noreply. O agente SSH temporário foi encerrado e o `core.sshCommand` removido (o `origin` é
+HTTPS). Os backups com o e-mail antigo estão em `D:\Sites\_backups\` (só locais).
+
+**Commits**: `e45594f` revisões e specs do revisor (SPEC-003 R13/R14, SPEC-005, SPEC-006) ·
+`b7dea35` R2.D1 (`autotrade-indicadores`: EMA/SMA lote e incremental, EMA bit a bit igual ao
+pandas) · `a01c392` R2.D2 (`autotrade-estrategia`: `Estrategia` + `EmaCross`, paridade exata de
+sinais).
+
+**Resultados**: fmt/clippy verdes; testes dominio 36, indicadores 9, estrategia 10; pytest 10.
+
+**Pendências registradas**: R13 (saídas de `EM_CONCILIACAO`) no começo da R4; testes de stop+alvo
+no mesmo candle e alvo no gap obrigatórios na R3.D1; `zeroize` na R6; registrar na SPEC-002 as
+diferenças de validação da config (R1.D2).
+
+**Próxima ação**: aguardar as revisões R2.D1 e R2.D2; com a R2 APROVADA, começar a R3.D1 (crate
+`autotrade-backtest`).
+
 ## 29/12/2026 — dev: R0.D4 e R1 (EM REVISÃO)
 
 **Commits**: `b19de40` R0.D4 (backtest com alvo 6 %: 2 alvos no spot, 6 nos futuros; nenhum
