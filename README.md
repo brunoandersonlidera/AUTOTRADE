@@ -7,19 +7,27 @@ estratégia **EMA Cross** no **spot** e em **futuros USDⓈ-M**, com modos **bac
 > ⚠️ Trading envolve risco de perda total. Resultados passados não garantem resultados futuros.
 > O projeto está em **desenvolvimento**: não há aptidão declarada para dinheiro real.
 
-## Situação (29/12/2026)
+## Situação (30/12/2026)
 
-O dono decidiu **reescrever o robô em Rust** ([ADR 0003](docs/adr/0003-reescrita-em-rust.md)).
-O robô Python que já funciona vira **referência** em `referencia/python/` e gera os arquivos de
-paridade que o Rust precisa reproduzir.
+**O robô novo é escrito em Rust** e está sendo construído por etapas (frentes R0 a R9,
+[ADR 0003](docs/adr/0003-reescrita-em-rust.md)). Ele ainda **não opera**: por enquanto tem a base,
+o domínio, os indicadores e a estratégia, todos testados contra a versão antiga.
 
-| Etapa | Estado |
+O código **Python** em `referencia/python/` é a **versão antiga**, congelada. Ela não recebe mais
+funções; serve só como referência para conferir que o Rust calcula exatamente igual
+(arquivos em `testdata/paridade/`).
+
+| Etapa (Rust) | Estado |
 |---|---|
-| Robô Python (EMA Cross, backtest, paper, real com travas) | ✅ referência, congelado |
-| R0–R3: workspace Rust, domínio, EMA Cross e backtest com paridade | ⏳ em andamento |
-| R4–R7: ordens com recuperação, reserva, Binance Spot, motor ao vivo (Marco A) | ⏳ |
-| R8: futuros USDⓈ-M | ⏳ |
+| R0: workspace Cargo e arquivos de paridade | ✅ pronto |
+| R1: domínio (mercado, candle, ordem, configuração, credenciais) | ✅ pronto |
+| R2: indicadores EMA/SMA e estratégia EMA Cross, idênticos ao Python | 🔎 quase pronta (um teste a mais pedido) |
+| R3: backtest e comando `autotrade backtest` | ⏳ próxima |
+| R4–R7: ordens com recuperação, risco, Binance Spot, motor ao vivo (Marco A) | ⏳ |
+| R8: futuros USDⓈ-M · R9: fechamento | ⏳ |
+| W0–W6: Web3 (leitura, corretoras descentralizadas, transferências) | 📝 proposta, depois da R7 |
 
+Até a R7, quem quiser rodar backtest ou paper usa a referência Python (seção Uso).
 Status ao vivo: [docs/frentes/STATUS.md](docs/frentes/STATUS.md).
 
 ## Repositório
@@ -39,7 +47,7 @@ cargo run -p autotrade -- backtest --csv testdata/paridade/candles.csv      # a 
 cargo run -p autotrade -- paper                                             # a partir da R7
 ```
 
-### Referência Python (funciona hoje)
+### Referência Python (versão antiga, congelada; usar só até a R7)
 
 ```powershell
 cd D:\Sites\AUTOTRADE\referencia\python      # antes da R0: na raiz do projeto
@@ -89,7 +97,7 @@ CLAUDE.md                 regras para o Claude Code
 |---|---|
 | [docs/README.md](docs/README.md) | Índice geral |
 | [docs/frentes/](docs/frentes/) | Plano em frentes e deltas, entregas e revisões |
-| [docs/arquitetura.md](docs/arquitetura.md) | Arquitetura atual (Python) e alvo |
+| [docs/arquitetura.md](docs/arquitetura.md) | Arquitetura em Rust e a referência Python |
 | [docs/fluxogramas.md](docs/fluxogramas.md) | Ciclo ao vivo, entrada, backtest, recuperação de ordem |
 | [docs/estrategia-ema-cross.md](docs/estrategia-ema-cross.md) · [docs/risco.md](docs/risco.md) | Regras de estratégia e risco |
 | [docs/operacao.md](docs/operacao.md) | Como rodar, chaves, incidentes |
