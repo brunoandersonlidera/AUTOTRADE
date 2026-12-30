@@ -11,3 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+autotrade-dominio.workspace = true
+rusqlite.workspace = true
+chrono.workspace = true
+thiserror.workspace = true

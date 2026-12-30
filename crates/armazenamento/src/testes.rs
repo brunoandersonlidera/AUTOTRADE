@@ -1,0 +1,638 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use autotrade_dominio::{Ambiente, LadoOrdem, Mercado, NovaIntencao, TipoOrdem};
+use chrono::TimeZone;
+
+use super::*;
+
+/// Pasta temporária própria do teste, apagada no fim.
+struct Pasta(PathBuf);
+
+impl Pasta {
+    fn nova() -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "autotrade-armaz-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Pasta(p)
+    }
+    fn banco(&self) -> PathBuf {
+        self.0.join("autotrade.db")
+    }
+}
+
+impl Drop for Pasta {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn d(s: &str) -> Decimal {
+    s.parse().unwrap()
+}
+
+fn t(seg: i64) -> DateTime<Utc> {
+    Utc.timestamp_opt(1_767_000_000 + seg, 123_456_789).unwrap()
+}
+
+fn btc() -> Simbolo {
+    Simbolo::novo("BTC", "USDT").unwrap()
+}
+
+fn did(s: &str) -> DecisionId {
+    DecisionId::novo(s).unwrap()
+}
+
+fn nova(decisao: &str, cid: &str) -> NovaIntencao {
+    NovaIntencao {
+        decision_id: did(decisao),
+        client_order_id: ClientOrderId::novo(cid).unwrap(),
+        ambiente: Ambiente::Demo,
+        conta: "principal".into(),
+        mercado: Mercado::Spot,
+        simbolo: btc(),
+        lado: LadoOrdem::Compra,
+        tipo: TipoOrdem::Mercado,
+        qtd: d("0.00012345"),
+        reduzir_apenas: false,
+        versao_politica: "risco-v1".into(),
+        criada_em: t(0),
+    }
+}
+
+fn intencao(decisao: &str, cid: &str) -> Intencao {
+    Intencao::nova(nova(decisao, cid)).unwrap()
+}
+
+fn reserva(valor: &str) -> NovaReserva {
+    NovaReserva {
+        ativo: "USDT".into(),
+        valor: d(valor),
+    }
+}
+
+fn fill(id_negocio: &str, lado: LadoOrdem, qtd: &str, preco: &str) -> NovoFill {
+    NovoFill {
+        venue: "binance".into(),
+        ambiente: Ambiente::Demo,
+        conta: "principal".into(),
+        mercado: Mercado::Spot,
+        simbolo: btc(),
+        id_negocio: id_negocio.into(),
+        id_ordem: "o-1".into(),
+        id_externo: "c1".into(),
+        lado,
+        qtd: d(qtd),
+        preco: d(preco),
+        comissao: Decimal::ZERO,
+        ativo_comissao: "USDT".into(),
+        em: t(5),
+    }
+}
+
+fn estado(b: &Banco, decisao: &str) -> EstadoOrdem {
+    b.intencao(&did(decisao))
+        .unwrap()
+        .unwrap()
+        .intencao
+        .estado()
+}
+
+// --- abertura e migrações --------------------------------------------------------------------
+
+#[test]
+fn arquivo_abre_em_wal_e_migra_uma_vez() {
+    let p = Pasta::nova();
+    let b = Banco::abrir(&p.banco()).unwrap();
+    assert_eq!(b.modo_diario().unwrap().to_lowercase(), "wal");
+    assert_eq!(b.versao_esquema().unwrap(), migracoes::ultima_versao());
+    drop(b);
+    let b = Banco::abrir(&p.banco()).unwrap();
+    let n: i64 = b
+        .conexao()
+        .query_row("SELECT COUNT(*) FROM migracoes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, migracoes::ultima_versao());
+    let fk: i64 = b
+        .conexao()
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(fk, 1);
+}
+
+#[test]
+fn migracoes_comecam_em_1_e_crescem_de_1_em_1() {
+    for (i, (v, _)) in migracoes::MIGRACOES.iter().enumerate() {
+        assert_eq!(*v, i as i64 + 1);
+    }
+}
+
+#[test]
+fn banco_de_versao_mais_nova_e_recusado() {
+    let p = Pasta::nova();
+    let b = Banco::abrir(&p.banco()).unwrap();
+    b.conexao()
+        .execute(
+            "INSERT INTO migracoes (versao, aplicada_em) VALUES (999, 'x')",
+            [],
+        )
+        .unwrap();
+    drop(b);
+    match Banco::abrir(&p.banco()) {
+        Err(ErroArmazenamento::EsquemaMaisNovo { banco: 999, .. }) => {}
+        outro => panic!("esperava EsquemaMaisNovo, veio {outro:?}"),
+    }
+}
+
+// --- intenções -------------------------------------------------------------------------------
+
+#[test]
+fn intencao_ida_e_volta_exata() {
+    let mut b = Banco::em_memoria().unwrap();
+    let mut n = nova("d1", "c1");
+    n.mercado = Mercado::Futuros;
+    n.lado = LadoOrdem::Venda;
+    n.reduzir_apenas = true;
+    n.tipo = TipoOrdem::StopMercado {
+        disparo: d("48123.10"),
+    };
+    let i = Intencao::nova(n).unwrap();
+    b.inserir_intencao("binance", &i, None).unwrap();
+    let g = b.intencao(&did("d1")).unwrap().unwrap();
+    assert_eq!(g.venue, "binance");
+    assert_eq!(g.intencao, i);
+    assert_eq!(g.intencao.criada_em(), t(0)); // nanossegundos preservados
+    assert_eq!(g.intencao.qtd().to_string(), "0.00012345");
+    assert_eq!(b.intencao(&did("outra")).unwrap(), None);
+    let por_cid = b
+        .intencao_por_client_id(
+            "binance",
+            Ambiente::Demo,
+            "principal",
+            Mercado::Futuros,
+            &ClientOrderId::novo("c1").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(por_cid.intencao, i);
+    assert_eq!(
+        b.intencao_por_client_id(
+            "binance",
+            Ambiente::Demo,
+            "principal",
+            Mercado::Spot,
+            &ClientOrderId::novo("c1").unwrap(),
+        )
+        .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn decisao_ou_client_id_repetidos_sao_recusados() {
+    let mut b = Banco::em_memoria().unwrap();
+    b.inserir_intencao("binance", &intencao("d1", "c1"), Some(&reserva("10")))
+        .unwrap();
+    assert!(matches!(
+        b.inserir_intencao("binance", &intencao("d1", "c2"), Some(&reserva("10"))),
+        Err(ErroArmazenamento::Duplicada(_))
+    ));
+    assert!(matches!(
+        b.inserir_intencao("binance", &intencao("d2", "c1"), Some(&reserva("10"))),
+        Err(ErroArmazenamento::Duplicada(_))
+    ));
+    // A reserva da tentativa recusada não ficou gravada (mesma transação).
+    let n: i64 = b
+        .conexao()
+        .query_row("SELECT COUNT(*) FROM reservas", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+    // O mesmo client id em outra conta ou outra venue é outra chave.
+    let mut outra = nova("d3", "c1");
+    outra.conta = "secundaria".into();
+    b.inserir_intencao("binance", &Intencao::nova(outra).unwrap(), None)
+        .unwrap();
+    b.inserir_intencao("outra-venue", &intencao("d4", "c1"), None)
+        .unwrap();
+}
+
+#[test]
+fn reserva_nasce_com_a_intencao() {
+    let mut b = Banco::em_memoria().unwrap();
+    b.inserir_intencao("binance", &intencao("d1", "c1"), Some(&reserva("20")))
+        .unwrap();
+    assert_eq!(
+        b.reserva(&did("d1")).unwrap(),
+        Some(Reserva {
+            ativo: "USDT".into(),
+            valor: d("20"),
+            liberado: Decimal::ZERO,
+            convertido: Decimal::ZERO,
+            estado: "ATIVA".into(),
+        })
+    );
+    assert!(matches!(
+        b.inserir_intencao("binance", &intencao("d2", "c2"), Some(&reserva("0"))),
+        Err(ErroArmazenamento::Invalida(_))
+    ));
+    assert_eq!(b.intencao(&did("d2")).unwrap(), None);
+    let mut i = intencao("d3", "c3");
+    i.transicionar(EstadoOrdem::EmEnvio).unwrap();
+    assert!(matches!(
+        b.inserir_intencao("binance", &i, None),
+        Err(ErroArmazenamento::Invalida(_))
+    ));
+}
+
+#[test]
+fn transicoes_passam_pelo_dominio() {
+    let mut b = Banco::em_memoria().unwrap();
+    b.inserir_intencao("binance", &intencao("d1", "c1"), None)
+        .unwrap();
+    // PREPARADA → ABERTA não existe na tabela.
+    assert!(matches!(
+        b.transicionar(&did("d1"), EstadoOrdem::Aberta, t(1)),
+        Err(ErroArmazenamento::Dominio(
+            ErroDominio::TransicaoInvalida { .. }
+        ))
+    ));
+    assert_eq!(estado(&b, "d1"), EstadoOrdem::Preparada);
+    // EM_ENVIO só por iniciar_envio.
+    assert!(matches!(
+        b.transicionar(&did("d1"), EstadoOrdem::EmEnvio, t(1)),
+        Err(ErroArmazenamento::Invalida(_))
+    ));
+    b.iniciar_envio(&did("d1"), t(1)).unwrap();
+    assert_eq!(
+        b.transicionar(&did("d1"), EstadoOrdem::Incerta, t(2))
+            .unwrap(),
+        Transicao::Mudou {
+            de: EstadoOrdem::EmEnvio,
+            para: EstadoOrdem::Incerta
+        }
+    );
+    assert_eq!(
+        b.transicionar(&did("d1"), EstadoOrdem::Incerta, t(3))
+            .unwrap(),
+        Transicao::SemMudanca
+    );
+    let g = b.intencao(&did("d1")).unwrap().unwrap();
+    assert_eq!(g.atualizada_em, t(2)); // SemMudanca não regrava
+    b.transicionar(&did("d1"), EstadoOrdem::Preenchida, t(4))
+        .unwrap();
+    // Terminal não reabre.
+    assert!(
+        b.transicionar(&did("d1"), EstadoOrdem::Aberta, t(5))
+            .is_err()
+    );
+    assert_eq!(estado(&b, "d1"), EstadoOrdem::Preenchida);
+    assert!(matches!(
+        b.transicionar(&did("nao-existe"), EstadoOrdem::Aberta, t(5)),
+        Err(ErroArmazenamento::NaoEncontrada(_))
+    ));
+}
+
+#[test]
+fn um_envio_por_intencao() {
+    let mut b = Banco::em_memoria().unwrap();
+    b.inserir_intencao("binance", &intencao("d1", "c1"), None)
+        .unwrap();
+    b.iniciar_envio(&did("d1"), t(1)).unwrap();
+    assert_eq!(estado(&b, "d1"), EstadoOrdem::EmEnvio);
+    assert!(b.iniciar_envio(&did("d1"), t(2)).is_err());
+    assert_eq!(b.total_tentativas_envio().unwrap(), 1);
+    b.concluir_envio(&did("d1"), ResultadoEnvio::Desconhecido, "timeout", t(3))
+        .unwrap();
+    assert!(
+        b.concluir_envio(&did("d1"), ResultadoEnvio::Aceita, "", t(4))
+            .is_err()
+    );
+    assert_eq!(
+        b.tentativas_envio(&did("d1")).unwrap(),
+        vec![TentativaEnvio {
+            iniciada_em: t(1),
+            resultado: Some(ResultadoEnvio::Desconhecido),
+            detalhe: Some("timeout".into()),
+            concluida_em: Some(t(3)),
+        }]
+    );
+    // Depois de INCERTA também não há segundo envio.
+    b.transicionar(&did("d1"), EstadoOrdem::Incerta, t(5))
+        .unwrap();
+    assert!(b.iniciar_envio(&did("d1"), t(6)).is_err());
+    assert_eq!(b.total_tentativas_envio().unwrap(), 1);
+}
+
+#[test]
+fn gatilhos_barram_quem_burla_a_api() {
+    let mut b = Banco::em_memoria().unwrap();
+    b.inserir_intencao("binance", &intencao("d1", "c1"), None)
+        .unwrap();
+    b.iniciar_envio(&did("d1"), t(1)).unwrap();
+    let c = b.conexao();
+    // Segunda tentativa direto no SQL: UNIQUE (intencao_id).
+    assert!(
+        c.execute(
+            "INSERT INTO tentativas_envio (intencao_id, iniciada_em)
+             SELECT id, 'x' FROM intencoes WHERE decision_id = 'd1'",
+            [],
+        )
+        .is_err()
+    );
+    assert!(c.execute("DELETE FROM tentativas_envio", []).is_err());
+    assert!(
+        c.execute(
+            "UPDATE intencoes SET qtd = '1' WHERE decision_id = 'd1'",
+            []
+        )
+        .is_err()
+    );
+    assert!(
+        c.execute(
+            "UPDATE intencoes SET estado = 'QUALQUER' WHERE decision_id = 'd1'",
+            []
+        )
+        .is_err()
+    );
+    assert!(c.execute("DELETE FROM intencoes", []).is_err());
+    c.execute(
+        "UPDATE intencoes SET estado = 'PREENCHIDA' WHERE decision_id = 'd1'",
+        [],
+    )
+    .unwrap();
+    assert!(
+        c.execute(
+            "UPDATE intencoes SET estado = 'ABERTA' WHERE decision_id = 'd1'",
+            []
+        )
+        .is_err()
+    );
+    b.registrar_fill(&fill("f1", LadoOrdem::Compra, "1", "10"))
+        .unwrap();
+    let c = b.conexao();
+    assert!(c.execute("UPDATE fills SET qtd = '2'", []).is_err());
+    assert!(c.execute("DELETE FROM fills", []).is_err());
+    assert!(c.execute("UPDATE lancamentos SET valor = '0'", []).is_err());
+    assert!(c.execute("DELETE FROM lancamentos", []).is_err());
+}
+
+#[test]
+fn lista_por_estado_em_ordem_de_gravacao() {
+    let mut b = Banco::em_memoria().unwrap();
+    for (dd, cid) in [("d1", "c1"), ("d2", "c2"), ("d3", "c3"), ("d4", "c4")] {
+        b.inserir_intencao("binance", &intencao(dd, cid), None)
+            .unwrap();
+    }
+    b.iniciar_envio(&did("d1"), t(1)).unwrap();
+    b.iniciar_envio(&did("d2"), t(1)).unwrap();
+    b.iniciar_envio(&did("d3"), t(1)).unwrap();
+    b.transicionar(&did("d1"), EstadoOrdem::Incerta, t(2))
+        .unwrap();
+    b.transicionar(&did("d2"), EstadoOrdem::Preenchida, t(2))
+        .unwrap();
+    let pend = b
+        .intencoes_nos_estados(&[EstadoOrdem::EmEnvio, EstadoOrdem::Incerta])
+        .unwrap();
+    let ids: Vec<_> = pend
+        .iter()
+        .map(|g| g.intencao.decision_id().como_str().to_owned())
+        .collect();
+    assert_eq!(ids, ["d1", "d3"]);
+    assert!(
+        b.intencoes_nos_estados(&[EstadoOrdem::EmConciliacao])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn dado_gravado_invalido_vira_corrompido() {
+    let mut b = Banco::em_memoria().unwrap();
+    b.inserir_intencao("binance", &intencao("d1", "c1"), None)
+        .unwrap();
+    // O gatilho impede mudar qtd; desliga-o só neste teste para simular arquivo danificado.
+    b.conexao()
+        .execute_batch(
+            "DROP TRIGGER intencoes_campos_imutaveis;
+             UPDATE intencoes SET qtd = 'abc' WHERE decision_id = 'd1';",
+        )
+        .unwrap();
+    assert!(matches!(
+        b.intencao(&did("d1")),
+        Err(ErroArmazenamento::Corrompido(_))
+    ));
+}
+
+// --- ordens ----------------------------------------------------------------------------------
+
+#[test]
+fn ordem_so_cresce_e_nao_troca_de_id() {
+    let mut b = Banco::em_memoria().unwrap();
+    let mut n = nova("d1", "c1");
+    n.qtd = d("0.01");
+    b.inserir_intencao("binance", &Intencao::nova(n).unwrap(), None)
+        .unwrap();
+    assert_eq!(b.ordem(&did("d1")).unwrap(), None);
+    b.gravar_ordem(&did("d1"), None, Decimal::ZERO, t(1))
+        .unwrap();
+    let o = b
+        .gravar_ordem(&did("d1"), Some("o-1"), d("0.004"), t(2))
+        .unwrap();
+    assert_eq!(o.id_ordem_corretora.as_deref(), Some("o-1"));
+    // Resposta antiga (menos executado, sem id) não desfaz.
+    let o = b.gravar_ordem(&did("d1"), None, d("0.002"), t(3)).unwrap();
+    assert_eq!(o.qtd_executada, d("0.004"));
+    assert_eq!(o.id_ordem_corretora.as_deref(), Some("o-1"));
+    assert_eq!(b.ordem(&did("d1")).unwrap(), Some(o));
+    assert!(matches!(
+        b.gravar_ordem(&did("d1"), Some("o-2"), d("0.004"), t(4)),
+        Err(ErroArmazenamento::Corrompido(_))
+    ));
+    assert!(matches!(
+        b.gravar_ordem(&did("d1"), Some("o-1"), d("0.02"), t(4)),
+        Err(ErroArmazenamento::Invalida(_))
+    ));
+    assert!(matches!(
+        b.gravar_ordem(&did("nao-existe"), None, Decimal::ZERO, t(4)),
+        Err(ErroArmazenamento::NaoEncontrada(_))
+    ));
+}
+
+// --- fills e lançamentos ---------------------------------------------------------------------
+
+#[test]
+fn fill_repetido_conta_uma_vez() {
+    let mut b = Banco::em_memoria().unwrap();
+    let f = fill("f1", LadoOrdem::Compra, "0.01", "50000");
+    assert!(b.registrar_fill(&f).unwrap());
+    assert!(!b.registrar_fill(&f).unwrap());
+    assert!(!b.registrar_fill(&f).unwrap());
+    assert_eq!(b.total_fills().unwrap(), 1);
+    assert_eq!(b.lancamentos().unwrap().len(), 2);
+    assert_eq!(
+        b.fills_da_ordem("binance", "principal", "c1").unwrap(),
+        vec![f.clone()]
+    );
+    // Mesmo id de negócio em outra conta é outro negócio.
+    let mut g = f.clone();
+    g.conta = "secundaria".into();
+    assert!(b.registrar_fill(&g).unwrap());
+    assert_eq!(b.total_fills().unwrap(), 2);
+}
+
+#[test]
+fn lancamentos_do_spot_e_taxa_em_terceiro_ativo() {
+    let mut b = Banco::em_memoria().unwrap();
+    let mut compra = fill("f1", LadoOrdem::Compra, "0.01", "50000");
+    compra.comissao = d("0.0003");
+    compra.ativo_comissao = "BNB".into();
+    b.registrar_fill(&compra).unwrap();
+    let mut venda = fill("f2", LadoOrdem::Venda, "0.004", "51000");
+    venda.comissao = d("0.204");
+    b.registrar_fill(&venda).unwrap();
+    let s = |ativo| {
+        b.saldo_lancado("binance", Ambiente::Demo, "principal", ativo)
+            .unwrap()
+    };
+    assert_eq!(s("BTC"), d("0.006"));
+    assert_eq!(s("USDT"), d("-500") + d("204") - d("0.204"));
+    assert_eq!(s("BNB"), d("-0.0003"));
+    let l = b.lancamentos().unwrap();
+    assert_eq!(l.len(), 6);
+    assert_eq!(
+        l.iter().filter(|l| l.motivo == "taxa").count(),
+        2,
+        "a taxa tem lançamento próprio (R10)"
+    );
+    assert!(l[0].origem.contains("/f1"));
+    // Outra conta não entra no saldo.
+    assert_eq!(
+        b.saldo_lancado("binance", Ambiente::Demo, "secundaria", "BTC")
+            .unwrap(),
+        Decimal::ZERO
+    );
+}
+
+#[test]
+fn futuros_lanca_so_a_taxa_por_enquanto() {
+    let mut b = Banco::em_memoria().unwrap();
+    let mut f = fill("f1", LadoOrdem::Venda, "0.01", "50000");
+    f.mercado = Mercado::Futuros;
+    f.comissao = d("0.2");
+    b.registrar_fill(&f).unwrap();
+    let l = b.lancamentos().unwrap();
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].motivo, "taxa");
+    assert_eq!(l[0].valor, d("-0.2"));
+}
+
+#[test]
+fn fill_invalido_e_recusado() {
+    let mut b = Banco::em_memoria().unwrap();
+    for (qtd, preco, com) in [("0", "1", "0"), ("1", "0", "0"), ("1", "1", "-0.1")] {
+        let mut f = fill("f1", LadoOrdem::Compra, qtd, preco);
+        f.comissao = d(com);
+        assert!(matches!(
+            b.registrar_fill(&f),
+            Err(ErroArmazenamento::Invalida(_))
+        ));
+    }
+    let mut f = fill("", LadoOrdem::Compra, "1", "1");
+    assert!(b.registrar_fill(&f).is_err());
+    f.id_negocio = "f1".into();
+    f.venue = " ".into();
+    assert!(b.registrar_fill(&f).is_err());
+    assert_eq!(b.total_fills().unwrap(), 0);
+}
+
+// --- cursores --------------------------------------------------------------------------------
+
+#[test]
+fn cursor_grava_e_substitui() {
+    let mut b = Banco::em_memoria().unwrap();
+    assert_eq!(b.cursor("negocios/binance/BTC").unwrap(), None);
+    b.gravar_cursor("negocios/binance/BTC", "f-1", t(1))
+        .unwrap();
+    b.gravar_cursor("negocios/binance/BTC", "f-7", t(2))
+        .unwrap();
+    assert_eq!(
+        b.cursor("negocios/binance/BTC").unwrap().as_deref(),
+        Some("f-7")
+    );
+}
+
+// --- reinício e concorrência -----------------------------------------------------------------
+
+#[test]
+fn tudo_sobrevive_a_nova_conexao() {
+    let p = Pasta::nova();
+    {
+        let mut b = Banco::abrir(&p.banco()).unwrap();
+        b.inserir_intencao("binance", &intencao("d1", "c1"), Some(&reserva("20")))
+            .unwrap();
+        b.iniciar_envio(&did("d1"), t(1)).unwrap();
+        b.registrar_fill(&fill("f1", LadoOrdem::Compra, "0.0001", "50000"))
+            .unwrap();
+        b.gravar_cursor("negocios", "f1", t(2)).unwrap();
+        // Queda: a conexão some sem concluir o envio.
+    }
+    let mut b = Banco::abrir(&p.banco()).unwrap();
+    let pend = b.intencoes_nos_estados(&[EstadoOrdem::EmEnvio]).unwrap();
+    assert_eq!(pend.len(), 1);
+    assert_eq!(pend[0].intencao, {
+        let mut i = intencao("d1", "c1");
+        i.transicionar(EstadoOrdem::EmEnvio).unwrap();
+        i
+    });
+    assert_eq!(b.tentativas_envio(&did("d1")).unwrap()[0].resultado, None);
+    assert!(b.iniciar_envio(&did("d1"), t(3)).is_err());
+    assert_eq!(b.total_tentativas_envio().unwrap(), 1);
+    assert_eq!(b.reserva(&did("d1")).unwrap().unwrap().valor, d("20"));
+    assert!(
+        !b.registrar_fill(&fill("f1", LadoOrdem::Compra, "0.0001", "50000"))
+            .unwrap()
+    );
+    assert_eq!(b.cursor("negocios").unwrap().as_deref(), Some("f1"));
+}
+
+#[test]
+fn duas_conexoes_disputando_o_envio_so_uma_ganha() {
+    for rodada in 0..10 {
+        let p = Pasta::nova();
+        let caminho = p.banco();
+        Banco::abrir(&caminho)
+            .unwrap()
+            .inserir_intencao("binance", &intencao("d1", "c1"), None)
+            .unwrap();
+        let barreira = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let fios: Vec<_> = (0..2)
+            .map(|_| {
+                let caminho = caminho.clone();
+                let barreira = barreira.clone();
+                std::thread::spawn(move || {
+                    let mut b = Banco::abrir(&caminho).unwrap();
+                    barreira.wait();
+                    b.iniciar_envio(&did("d1"), t(1)).is_ok()
+                })
+            })
+            .collect();
+        let ganhos = fios
+            .into_iter()
+            .map(|f| f.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(ganhos, 1, "rodada {rodada}");
+        assert_eq!(
+            Banco::abrir(&caminho)
+                .unwrap()
+                .total_tentativas_envio()
+                .unwrap(),
+            1
+        );
+    }
+}

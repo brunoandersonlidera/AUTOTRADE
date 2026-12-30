@@ -1,3 +1,895 @@
-//! SQLite: intenções, ordens, fills, reservas e lançamentos.
+//! SQLite: intenções, tentativas de envio, ordens, fills, reservas, lançamentos e cursores.
 //!
-//! Crate vazio criado na R0.D2; o conteúdo chega nas frentes seguintes (SPEC-005).
+//! - Modo WAL, `synchronous=FULL`, chaves estrangeiras ligadas e espera de 5 s por trava.
+//! - Migrações versionadas em [`migracoes`](crate) (tabela `migracoes`).
+//! - Decimais e instantes gravados como TEXT exato.
+//! - Toda mudança de estado de intenção passa por [`EstadoOrdem::validar`] (domínio) numa
+//!   transação `IMMEDIATE`; gatilhos no banco repetem as regras que não podem falhar: estado
+//!   terminal não reabre, campos da intenção são imutáveis, no máximo uma tentativa de envio por
+//!   intenção, fills e lançamentos só recebem inserções.
+//! - Nomes genéricos (SPEC-006): `venue` (corretora ou rede), `conta` e `id_externo` com
+//!   `tipo_id_externo` (hoje só `client_order_id`).
+
+mod migracoes;
+mod texto;
+
+use std::path::Path;
+use std::time::Duration;
+
+use autotrade_dominio::{
+    Ambiente, ClientOrderId, DateTime, Decimal, DecisionId, ErroDominio, EstadoOrdem, Intencao,
+    LadoOrdem, Mercado, NovaIntencao, Simbolo, TipoOrdem, Transicao, Utc,
+};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+
+/// `tipo_id_externo` das ordens de corretora.
+pub const TIPO_CLIENT_ORDER_ID: &str = "client_order_id";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ErroArmazenamento {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Dominio(#[from] ErroDominio),
+    #[error("já gravado: {0}")]
+    Duplicada(String),
+    #[error("não encontrado: {0}")]
+    NaoEncontrada(String),
+    #[error("dado gravado inválido: {0}")]
+    Corrompido(String),
+    #[error("banco no esquema {banco}; este programa conhece até o {conhecida}")]
+    EsquemaMaisNovo { banco: i64, conhecida: i64 },
+    #[error("operação inválida: {0}")]
+    Invalida(&'static str),
+}
+
+type Res<T> = Result<T, ErroArmazenamento>;
+
+/// Violação de UNIQUE/PRIMARY KEY vira `Duplicada`; o resto segue como erro do SQLite.
+fn duplicada(e: rusqlite::Error, o_que: impl FnOnce() -> String) -> ErroArmazenamento {
+    match &e {
+        rusqlite::Error::SqliteFailure(f, _)
+            if f.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                || f.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
+        {
+            ErroArmazenamento::Duplicada(o_que())
+        }
+        _ => ErroArmazenamento::Sqlite(e),
+    }
+}
+
+/// Reserva criada junto com a intenção (R2 da SPEC-003). As regras de liberação chegam na R5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NovaReserva {
+    pub ativo: String,
+    pub valor: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reserva {
+    pub ativo: String,
+    pub valor: Decimal,
+    pub liberado: Decimal,
+    pub convertido: Decimal,
+    pub estado: String,
+}
+
+/// Intenção lida do banco.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntencaoGravada {
+    pub venue: String,
+    pub intencao: Intencao,
+    pub atualizada_em: DateTime<Utc>,
+}
+
+/// Resultado de uma tentativa de envio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultadoEnvio {
+    Aceita,
+    Rejeitada,
+    /// Timeout, -1007, 5xx: a intenção vai para `INCERTA`.
+    Desconhecido,
+    /// Nada foi enviado (429/418).
+    LimiteTaxa,
+}
+
+impl ResultadoEnvio {
+    fn texto(self) -> &'static str {
+        match self {
+            ResultadoEnvio::Aceita => "ACEITA",
+            ResultadoEnvio::Rejeitada => "REJEITADA",
+            ResultadoEnvio::Desconhecido => "DESCONHECIDO",
+            ResultadoEnvio::LimiteTaxa => "LIMITE_TAXA",
+        }
+    }
+
+    fn ler(s: &str) -> Res<Self> {
+        match s {
+            "ACEITA" => Ok(ResultadoEnvio::Aceita),
+            "REJEITADA" => Ok(ResultadoEnvio::Rejeitada),
+            "DESCONHECIDO" => Ok(ResultadoEnvio::Desconhecido),
+            "LIMITE_TAXA" => Ok(ResultadoEnvio::LimiteTaxa),
+            _ => Err(ErroArmazenamento::Corrompido(format!("resultado: {s:?}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TentativaEnvio {
+    pub iniciada_em: DateTime<Utc>,
+    pub resultado: Option<ResultadoEnvio>,
+    pub detalhe: Option<String>,
+    pub concluida_em: Option<DateTime<Utc>>,
+}
+
+/// O que a corretora disse da ordem de uma intenção.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrdemGravada {
+    pub id_ordem_corretora: Option<String>,
+    pub qtd_executada: Decimal,
+    pub atualizada_em: DateTime<Utc>,
+}
+
+/// Negócio a registrar (contrato `Fill` da SPEC-004). Chave de deduplicação: venue, ambiente,
+/// conta, mercado, símbolo e `id_negocio`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NovoFill {
+    pub venue: String,
+    pub ambiente: Ambiente,
+    pub conta: String,
+    pub mercado: Mercado,
+    pub simbolo: Simbolo,
+    pub id_negocio: String,
+    /// Id da ordem na corretora.
+    pub id_ordem: String,
+    /// `client_order_id` da ordem (texto genérico).
+    pub id_externo: String,
+    pub lado: LadoOrdem,
+    pub qtd: Decimal,
+    pub preco: Decimal,
+    pub comissao: Decimal,
+    pub ativo_comissao: String,
+    pub em: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lancamento {
+    pub origem: String,
+    pub venue: String,
+    pub ambiente: Ambiente,
+    pub conta: String,
+    pub ativo: String,
+    pub motivo: String,
+    pub valor: Decimal,
+}
+
+/// Uma conexão com o banco. Cada processo ou thread abre a sua.
+#[derive(Debug)]
+pub struct Banco {
+    conn: Connection,
+}
+
+impl Banco {
+    /// Abre (ou cria) o arquivo, liga WAL e aplica as migrações que faltam.
+    pub fn abrir(caminho: &Path) -> Res<Self> {
+        let conn = Connection::open(caminho)?;
+        let modo: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        if !modo.eq_ignore_ascii_case("wal") {
+            return Err(ErroArmazenamento::Invalida(
+                "o banco não aceitou o modo WAL",
+            ));
+        }
+        Self::preparar(conn)
+    }
+
+    /// Banco só em memória (testes). Sem WAL, que não existe em memória.
+    pub fn em_memoria() -> Res<Self> {
+        Self::preparar(Connection::open_in_memory()?)
+    }
+
+    fn preparar(mut conn: Connection) -> Res<Self> {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        migracoes::migrar(&mut conn)?;
+        Ok(Banco { conn })
+    }
+
+    pub fn versao_esquema(&self) -> Res<i64> {
+        migracoes::versao_atual(&self.conn)
+    }
+
+    /// Modo do diário (`wal` para arquivo).
+    pub fn modo_diario(&self) -> Res<String> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))?)
+    }
+
+    // --- intenções -------------------------------------------------------------------------
+
+    /// Grava a intenção (em `PREPARADA`) e, se houver, a reserva, na mesma transação.
+    pub fn inserir_intencao(
+        &mut self,
+        venue: &str,
+        i: &Intencao,
+        reserva: Option<&NovaReserva>,
+    ) -> Res<()> {
+        if venue.trim().is_empty() {
+            return Err(ErroArmazenamento::Invalida("venue vazio"));
+        }
+        if i.estado() != EstadoOrdem::Preparada {
+            return Err(ErroArmazenamento::Invalida(
+                "intenção nova deve estar em PREPARADA",
+            ));
+        }
+        if let Some(r) = reserva
+            && (r.valor <= Decimal::ZERO || r.ativo.trim().is_empty())
+        {
+            return Err(ErroArmazenamento::Invalida(
+                "reserva sem ativo ou com valor ≤ 0",
+            ));
+        }
+        let (tipo, disparo) = match i.tipo() {
+            TipoOrdem::Mercado => ("mercado", None),
+            TipoOrdem::StopMercado { disparo } => ("stop_mercado", Some(disparo.to_string())),
+        };
+        let criada = texto::instante(i.criada_em());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO intencoes (decision_id, venue, ambiente, conta, mercado, simbolo, lado,
+                 tipo, disparo, qtd, reduzir_apenas, versao_politica, tipo_id_externo, id_externo,
+                 estado, criada_em, atualizada_em)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
+            params![
+                i.decision_id().como_str(),
+                venue,
+                texto::ambiente(i.ambiente()),
+                i.conta(),
+                texto::mercado(i.mercado()),
+                i.simbolo().to_string(),
+                texto::lado(i.lado()),
+                tipo,
+                disparo,
+                i.qtd().to_string(),
+                i.reduzir_apenas(),
+                i.versao_politica(),
+                TIPO_CLIENT_ORDER_ID,
+                i.client_order_id().como_str(),
+                i.estado().nome(),
+                criada,
+            ],
+        )
+        .map_err(|e| {
+            duplicada(e, || {
+                format!(
+                    "intenção {} / client id {}",
+                    i.decision_id().como_str(),
+                    i.client_order_id().como_str()
+                )
+            })
+        })?;
+        if let Some(r) = reserva {
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO reservas (intencao_id, venue, ambiente, conta, ativo, valor, estado,
+                     criada_em, atualizada_em)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ATIVA', ?7, ?7)",
+                params![
+                    id,
+                    venue,
+                    texto::ambiente(i.ambiente()),
+                    i.conta(),
+                    r.ativo,
+                    r.valor.to_string(),
+                    criada,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn intencao(&self, d: &DecisionId) -> Res<Option<IntencaoGravada>> {
+        self.conn
+            .query_row(
+                &format!("{SELECT_INTENCAO} WHERE decision_id = ?1"),
+                [d.como_str()],
+                |r| Ok(ler_intencao(r)),
+            )
+            .optional()?
+            .transpose()
+    }
+
+    /// Intenção pela chave externa (venue, ambiente, conta, mercado, client id).
+    pub fn intencao_por_client_id(
+        &self,
+        venue: &str,
+        ambiente: Ambiente,
+        conta: &str,
+        mercado: Mercado,
+        id: &ClientOrderId,
+    ) -> Res<Option<IntencaoGravada>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "{SELECT_INTENCAO} WHERE venue = ?1 AND ambiente = ?2 AND conta = ?3
+                     AND mercado = ?4 AND tipo_id_externo = ?5 AND id_externo = ?6"
+                ),
+                params![
+                    venue,
+                    texto::ambiente(ambiente),
+                    conta,
+                    texto::mercado(mercado),
+                    TIPO_CLIENT_ORDER_ID,
+                    id.como_str()
+                ],
+                |r| Ok(ler_intencao(r)),
+            )
+            .optional()?
+            .transpose()
+    }
+
+    /// Intenções em qualquer dos estados, na ordem de gravação (o reconciliador usa
+    /// `EM_ENVIO`, `INCERTA` e `EM_CONCILIACAO`).
+    pub fn intencoes_nos_estados(&self, estados: &[EstadoOrdem]) -> Res<Vec<IntencaoGravada>> {
+        let mut st = self
+            .conn
+            .prepare(&format!("{SELECT_INTENCAO} WHERE estado = ?1 ORDER BY id"))?;
+        let mut todas = Vec::new();
+        for e in estados {
+            let linhas = st.query_map([e.nome()], |r| {
+                Ok((r.get::<_, i64>("id")?, ler_intencao(r)))
+            })?;
+            for l in linhas {
+                let (id, i) = l?;
+                todas.push((id, i?));
+            }
+        }
+        todas.sort_by_key(|(id, _)| *id);
+        todas.dedup_by_key(|(id, _)| *id);
+        Ok(todas.into_iter().map(|(_, i)| i).collect())
+    }
+
+    /// Muda o estado validando pelo domínio, numa transação `IMMEDIATE`. `EM_ENVIO` só por
+    /// [`Banco::iniciar_envio`], que também grava a tentativa.
+    pub fn transicionar(
+        &mut self,
+        d: &DecisionId,
+        para: EstadoOrdem,
+        em: DateTime<Utc>,
+    ) -> Res<Transicao> {
+        if para == EstadoOrdem::EmEnvio {
+            return Err(ErroArmazenamento::Invalida("EM_ENVIO só por iniciar_envio"));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let t = mudar_estado(&tx, d, para, em)?.1;
+        tx.commit()?;
+        Ok(t)
+    }
+
+    /// `PREPARADA → EM_ENVIO` e registro da tentativa, na mesma transação, ANTES da rede (R3).
+    /// Uma segunda chamada para a mesma intenção falha (domínio e `UNIQUE` do banco).
+    pub fn iniciar_envio(&mut self, d: &DecisionId, em: DateTime<Utc>) -> Res<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, _) = mudar_estado(&tx, d, EstadoOrdem::EmEnvio, em)?;
+        tx.execute(
+            "INSERT INTO tentativas_envio (intencao_id, iniciada_em) VALUES (?1, ?2)",
+            params![id, texto::instante(em)],
+        )
+        .map_err(|e| duplicada(e, || format!("tentativa de envio de {}", d.como_str())))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Anota o resultado da tentativa (uma vez). Não muda o estado da intenção.
+    pub fn concluir_envio(
+        &mut self,
+        d: &DecisionId,
+        resultado: ResultadoEnvio,
+        detalhe: &str,
+        em: DateTime<Utc>,
+    ) -> Res<()> {
+        let n = self.conn.execute(
+            "UPDATE tentativas_envio SET resultado = ?1, detalhe = ?2, concluida_em = ?3
+             WHERE resultado IS NULL
+               AND intencao_id = (SELECT id FROM intencoes WHERE decision_id = ?4)",
+            params![
+                resultado.texto(),
+                detalhe,
+                texto::instante(em),
+                d.como_str()
+            ],
+        )?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(ErroArmazenamento::NaoEncontrada(format!(
+                "tentativa aberta de {}",
+                d.como_str()
+            )))
+        }
+    }
+
+    pub fn tentativas_envio(&self, d: &DecisionId) -> Res<Vec<TentativaEnvio>> {
+        let mut st = self.conn.prepare(
+            "SELECT t.iniciada_em, t.resultado, t.detalhe, t.concluida_em
+             FROM tentativas_envio t JOIN intencoes i ON i.id = t.intencao_id
+             WHERE i.decision_id = ?1 ORDER BY t.id",
+        )?;
+        let linhas = st.query_map([d.como_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut v = Vec::new();
+        for l in linhas {
+            let (ini, res, det, fim) = l?;
+            v.push(TentativaEnvio {
+                iniciada_em: texto::ler_instante(&ini)?,
+                resultado: res.as_deref().map(ResultadoEnvio::ler).transpose()?,
+                detalhe: det,
+                concluida_em: fim.as_deref().map(texto::ler_instante).transpose()?,
+            });
+        }
+        Ok(v)
+    }
+
+    /// Total de tentativas de envio gravadas (todas as intenções).
+    pub fn total_tentativas_envio(&self) -> Res<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM tentativas_envio", [], |r| r.get(0))?)
+    }
+
+    pub fn reserva(&self, d: &DecisionId) -> Res<Option<Reserva>> {
+        let r = self
+            .conn
+            .query_row(
+                "SELECT r.ativo, r.valor, r.liberado, r.convertido, r.estado
+                 FROM reservas r JOIN intencoes i ON i.id = r.intencao_id
+                 WHERE i.decision_id = ?1",
+                [d.como_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        r.map(|(ativo, valor, liberado, convertido, estado)| {
+            Ok(Reserva {
+                ativo,
+                valor: texto::ler_decimal(&valor)?,
+                liberado: texto::ler_decimal(&liberado)?,
+                convertido: texto::ler_decimal(&convertido)?,
+                estado,
+            })
+        })
+        .transpose()
+    }
+
+    // --- ordens ----------------------------------------------------------------------------
+
+    /// Grava o que a corretora disse da ordem. O id da corretora, uma vez conhecido, não muda;
+    /// a quantidade executada só cresce (resposta antiga não desfaz execução, R7).
+    pub fn gravar_ordem(
+        &mut self,
+        d: &DecisionId,
+        id_ordem_corretora: Option<&str>,
+        qtd_executada: Decimal,
+        em: DateTime<Utc>,
+    ) -> Res<OrdemGravada> {
+        if qtd_executada < Decimal::ZERO {
+            return Err(ErroArmazenamento::Invalida("quantidade executada negativa"));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, qtd): (i64, String) = tx
+            .query_row(
+                "SELECT id, qtd FROM intencoes WHERE decision_id = ?1",
+                [d.como_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| ErroArmazenamento::NaoEncontrada(d.como_str().to_owned()))?;
+        if qtd_executada > texto::ler_decimal(&qtd)? {
+            return Err(ErroArmazenamento::Invalida(
+                "quantidade executada maior que a da intenção",
+            ));
+        }
+        let atual = ler_ordem(&tx, id)?;
+        let agora = texto::instante(em);
+        let gravada = match atual {
+            None => {
+                tx.execute(
+                    "INSERT INTO ordens (intencao_id, id_ordem_corretora, qtd_executada,
+                         criada_em, atualizada_em) VALUES (?1, ?2, ?3, ?4, ?4)",
+                    params![id, id_ordem_corretora, qtd_executada.to_string(), agora],
+                )?;
+                OrdemGravada {
+                    id_ordem_corretora: id_ordem_corretora.map(str::to_owned),
+                    qtd_executada,
+                    atualizada_em: em,
+                }
+            }
+            Some(o) => {
+                if let (Some(antigo), Some(novo)) = (&o.id_ordem_corretora, id_ordem_corretora)
+                    && antigo != novo
+                {
+                    return Err(ErroArmazenamento::Corrompido(format!(
+                        "ordem de {} com id {antigo:?} recebeu id {novo:?}",
+                        d.como_str()
+                    )));
+                }
+                let id_final = o
+                    .id_ordem_corretora
+                    .clone()
+                    .or_else(|| id_ordem_corretora.map(str::to_owned));
+                let qtd_final = o.qtd_executada.max(qtd_executada);
+                tx.execute(
+                    "UPDATE ordens SET id_ordem_corretora = ?1, qtd_executada = ?2,
+                         atualizada_em = ?3 WHERE intencao_id = ?4",
+                    params![id_final, qtd_final.to_string(), agora, id],
+                )?;
+                OrdemGravada {
+                    id_ordem_corretora: id_final,
+                    qtd_executada: qtd_final,
+                    atualizada_em: em,
+                }
+            }
+        };
+        tx.commit()?;
+        Ok(gravada)
+    }
+
+    pub fn ordem(&self, d: &DecisionId) -> Res<Option<OrdemGravada>> {
+        let id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM intencoes WHERE decision_id = ?1",
+                [d.como_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => ler_ordem(&self.conn, id),
+            None => Ok(None),
+        }
+    }
+
+    // --- fills e lançamentos ---------------------------------------------------------------
+
+    /// Registra o fill e os lançamentos dele, numa transação. Devolve `false` (e não lança
+    /// nada) se o mesmo negócio já foi registrado: evento repetido = uma contabilização.
+    ///
+    /// Lançamentos: no spot, base ± qtd e cotação ∓ qtd × preço (motivo `negocio`); em
+    /// qualquer mercado, a comissão sai do ativo dela (motivo `taxa`, R10). O resultado de
+    /// futuros (margem, PnL) chega na R8.
+    pub fn registrar_fill(&mut self, f: &NovoFill) -> Res<bool> {
+        if f.qtd <= Decimal::ZERO || f.preco <= Decimal::ZERO || f.comissao < Decimal::ZERO {
+            return Err(ErroArmazenamento::Invalida(
+                "fill com quantidade ou preço ≤ 0, ou comissão negativa",
+            ));
+        }
+        if [
+            &f.venue,
+            &f.conta,
+            &f.id_negocio,
+            &f.id_ordem,
+            &f.ativo_comissao,
+        ]
+        .iter()
+        .any(|s| s.trim().is_empty())
+        {
+            return Err(ErroArmazenamento::Invalida("fill com identificador vazio"));
+        }
+        let agora = texto::instante(Utc::now());
+        let amb = texto::ambiente(f.ambiente);
+        let merc = texto::mercado(f.mercado);
+        let simbolo = f.simbolo.to_string();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "INSERT INTO fills (venue, ambiente, conta, mercado, simbolo, id_negocio, id_ordem,
+                 id_externo, lado, qtd, preco, comissao, ativo_comissao, em, registrado_em)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT (venue, ambiente, conta, mercado, simbolo, id_negocio) DO NOTHING",
+            params![
+                f.venue,
+                amb,
+                f.conta,
+                merc,
+                simbolo,
+                f.id_negocio,
+                f.id_ordem,
+                f.id_externo,
+                texto::lado(f.lado),
+                f.qtd.to_string(),
+                f.preco.to_string(),
+                f.comissao.to_string(),
+                f.ativo_comissao,
+                texto::instante(f.em),
+                agora,
+            ],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let fill_id = tx.last_insert_rowid();
+        let origem = format!(
+            "fill/{}/{amb}/{}/{merc}/{simbolo}/{}",
+            f.venue, f.conta, f.id_negocio
+        );
+        let lancar = |ativo: &str, motivo: &str, valor: Decimal| {
+            tx.execute(
+                "INSERT INTO lancamentos (origem, fill_id, venue, ambiente, conta, ativo, motivo,
+                     valor, registrado_em) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    origem,
+                    fill_id,
+                    f.venue,
+                    amb,
+                    f.conta,
+                    ativo,
+                    motivo,
+                    valor.to_string(),
+                    agora
+                ],
+            )
+        };
+        if f.mercado == Mercado::Spot {
+            let (base, cotacao) = match f.lado {
+                LadoOrdem::Compra => (f.qtd, -(f.qtd * f.preco)),
+                LadoOrdem::Venda => (-f.qtd, f.qtd * f.preco),
+            };
+            lancar(f.simbolo.base(), "negocio", base)?;
+            lancar(f.simbolo.cotacao(), "negocio", cotacao)?;
+        }
+        if f.comissao > Decimal::ZERO {
+            lancar(&f.ativo_comissao, "taxa", -f.comissao)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Fills da ordem com este id externo, na ordem de registro.
+    pub fn fills_da_ordem(&self, venue: &str, conta: &str, id_externo: &str) -> Res<Vec<NovoFill>> {
+        let mut st = self.conn.prepare(
+            "SELECT venue, ambiente, conta, mercado, simbolo, id_negocio, id_ordem, id_externo,
+                 lado, qtd, preco, comissao, ativo_comissao, em
+             FROM fills WHERE venue = ?1 AND conta = ?2 AND id_externo = ?3 ORDER BY id",
+        )?;
+        let linhas = st.query_map(params![venue, conta, id_externo], |r| {
+            let mut c = Vec::with_capacity(14);
+            for i in 0..14 {
+                c.push(r.get::<_, String>(i)?);
+            }
+            Ok(c)
+        })?;
+        let mut v = Vec::new();
+        for l in linhas {
+            let c = l?;
+            v.push(NovoFill {
+                venue: c[0].clone(),
+                ambiente: texto::ler_ambiente(&c[1])?,
+                conta: c[2].clone(),
+                mercado: texto::ler_mercado(&c[3])?,
+                simbolo: texto::ler_simbolo(&c[4])?,
+                id_negocio: c[5].clone(),
+                id_ordem: c[6].clone(),
+                id_externo: c[7].clone(),
+                lado: texto::ler_lado(&c[8])?,
+                qtd: texto::ler_decimal(&c[9])?,
+                preco: texto::ler_decimal(&c[10])?,
+                comissao: texto::ler_decimal(&c[11])?,
+                ativo_comissao: c[12].clone(),
+                em: texto::ler_instante(&c[13])?,
+            });
+        }
+        Ok(v)
+    }
+
+    pub fn total_fills(&self) -> Res<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM fills", [], |r| r.get(0))?)
+    }
+
+    /// Todos os lançamentos, na ordem de registro.
+    pub fn lancamentos(&self) -> Res<Vec<Lancamento>> {
+        let mut st = self.conn.prepare(
+            "SELECT origem, venue, ambiente, conta, ativo, motivo, valor
+             FROM lancamentos ORDER BY id",
+        )?;
+        let linhas = st.query_map([], |r| {
+            let mut c = Vec::with_capacity(7);
+            for i in 0..7 {
+                c.push(r.get::<_, String>(i)?);
+            }
+            Ok(c)
+        })?;
+        let mut v = Vec::new();
+        for l in linhas {
+            let c = l?;
+            v.push(Lancamento {
+                origem: c[0].clone(),
+                venue: c[1].clone(),
+                ambiente: texto::ler_ambiente(&c[2])?,
+                conta: c[3].clone(),
+                ativo: c[4].clone(),
+                motivo: c[5].clone(),
+                valor: texto::ler_decimal(&c[6])?,
+            });
+        }
+        Ok(v)
+    }
+
+    /// Soma dos lançamentos de um ativo numa conta.
+    pub fn saldo_lancado(
+        &self,
+        venue: &str,
+        ambiente: Ambiente,
+        conta: &str,
+        ativo: &str,
+    ) -> Res<Decimal> {
+        Ok(self
+            .lancamentos()?
+            .into_iter()
+            .filter(|l| {
+                l.venue == venue && l.ambiente == ambiente && l.conta == conta && l.ativo == ativo
+            })
+            .map(|l| l.valor)
+            .sum())
+    }
+
+    // --- cursores --------------------------------------------------------------------------
+
+    pub fn cursor(&self, chave: &str) -> Res<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT valor FROM cursores WHERE chave = ?1",
+                [chave],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn gravar_cursor(&mut self, chave: &str, valor: &str, em: DateTime<Utc>) -> Res<()> {
+        self.conn.execute(
+            "INSERT INTO cursores (chave, valor, atualizado_em) VALUES (?1, ?2, ?3)
+             ON CONFLICT (chave) DO UPDATE SET valor = excluded.valor,
+                 atualizado_em = excluded.atualizado_em",
+            params![chave, valor, texto::instante(em)],
+        )?;
+        Ok(())
+    }
+
+    /// Conexão crua, só para testes que precisam burlar a API e provar os gatilhos.
+    #[cfg(test)]
+    pub(crate) fn conexao(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+const SELECT_INTENCAO: &str = "SELECT id, decision_id, venue, ambiente, conta, mercado, simbolo,
+    lado, tipo, disparo, qtd, reduzir_apenas, versao_politica, tipo_id_externo, id_externo,
+    estado, criada_em, atualizada_em FROM intencoes";
+
+/// Monta a intenção de uma linha de `SELECT_INTENCAO`. Erro de leitura da coluna vem como
+/// `Err` externo (rusqlite); dado inválido vem como `Err` interno (`Corrompido`).
+fn ler_intencao(r: &Row<'_>) -> Res<IntencaoGravada> {
+    let s = |c: &str| -> Res<String> { Ok(r.get::<_, String>(c)?) };
+    let tipo = s("tipo")?;
+    let disparo: Option<String> = r.get("disparo")?;
+    let tipo = match (tipo.as_str(), disparo) {
+        ("mercado", None) => TipoOrdem::Mercado,
+        ("stop_mercado", Some(d)) => TipoOrdem::StopMercado {
+            disparo: texto::ler_decimal(&d)?,
+        },
+        (t, _) => return Err(ErroArmazenamento::Corrompido(format!("tipo: {t:?}"))),
+    };
+    if s("tipo_id_externo")? != TIPO_CLIENT_ORDER_ID {
+        return Err(ErroArmazenamento::Corrompido(
+            "intenção com id externo que não é client_order_id".to_owned(),
+        ));
+    }
+    let corrompido = |e: ErroDominio| ErroArmazenamento::Corrompido(e.to_string());
+    let n = NovaIntencao {
+        decision_id: DecisionId::novo(s("decision_id")?).map_err(corrompido)?,
+        client_order_id: ClientOrderId::novo(s("id_externo")?).map_err(corrompido)?,
+        ambiente: texto::ler_ambiente(&s("ambiente")?)?,
+        conta: s("conta")?,
+        mercado: texto::ler_mercado(&s("mercado")?)?,
+        simbolo: texto::ler_simbolo(&s("simbolo")?)?,
+        lado: texto::ler_lado(&s("lado")?)?,
+        tipo,
+        qtd: texto::ler_decimal(&s("qtd")?)?,
+        reduzir_apenas: r.get::<_, bool>("reduzir_apenas")?,
+        versao_politica: s("versao_politica")?,
+        criada_em: texto::ler_instante(&s("criada_em")?)?,
+    };
+    let estado = texto::ler_estado(&s("estado")?)?;
+    Ok(IntencaoGravada {
+        venue: s("venue")?,
+        intencao: Intencao::restaurar(n, estado).map_err(corrompido)?,
+        atualizada_em: texto::ler_instante(&s("atualizada_em")?)?,
+    })
+}
+
+fn ler_ordem(conn: &Connection, intencao_id: i64) -> Res<Option<OrdemGravada>> {
+    let r = conn
+        .query_row(
+            "SELECT id_ordem_corretora, qtd_executada, atualizada_em FROM ordens
+             WHERE intencao_id = ?1",
+            [intencao_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    r.map(|(id, qtd, em)| {
+        Ok(OrdemGravada {
+            id_ordem_corretora: id,
+            qtd_executada: texto::ler_decimal(&qtd)?,
+            atualizada_em: texto::ler_instante(&em)?,
+        })
+    })
+    .transpose()
+}
+
+/// Lê o estado, valida pelo domínio e grava (com `WHERE estado = antigo`). Devolve o id da
+/// intenção e a transição. Deve rodar dentro de uma transação `IMMEDIATE`.
+fn mudar_estado(
+    conn: &Connection,
+    d: &DecisionId,
+    para: EstadoOrdem,
+    em: DateTime<Utc>,
+) -> Res<(i64, Transicao)> {
+    let (id, atual): (i64, String) = conn
+        .query_row(
+            "SELECT id, estado FROM intencoes WHERE decision_id = ?1",
+            [d.como_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| ErroArmazenamento::NaoEncontrada(d.como_str().to_owned()))?;
+    let atual = texto::ler_estado(&atual)?;
+    let t = atual.validar(para)?;
+    if let Transicao::Mudou { de, para } = t {
+        let n = conn.execute(
+            "UPDATE intencoes SET estado = ?1, atualizada_em = ?2
+             WHERE id = ?3 AND estado = ?4",
+            params![para.nome(), texto::instante(em), id, de.nome()],
+        )?;
+        if n != 1 {
+            return Err(ErroArmazenamento::Invalida(
+                "estado mudou durante a transação",
+            ));
+        }
+    }
+    Ok((id, t))
+}
+
+#[cfg(test)]
+mod testes;
