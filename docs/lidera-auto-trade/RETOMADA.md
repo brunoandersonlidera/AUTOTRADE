@@ -2,6 +2,17 @@
 
 Registro para a próxima sessão. Confira o diff real antes de confiar nestas notas.
 
+## 30/12/2026 — dev: R4.D5 (EM REVISÃO)
+
+**Commits**: `9f47a55` revisões R4.D3 (APROVADO) e R4.D4 (AJUSTAR), SPEC-003 R15/R16; `72544e3`
+R4.D5 (R16 atômico em `inserir_entrada`, R15 no domínio, no emissor e no reconciliador, testes
+de conferência e de relógio voltando); entrega `docs/frentes/entregas/R4.D5.md`.
+
+**Resultados**: fmt e clippy verdes; 190 testes Rust; pytest 10; 12 mutações (11 pegas, 1 em
+código inalcançável, que foi removido).
+
+**Próxima ação**: aguardar a revisão da R4.D5. A R4 fecha com o APROVADO dela; só então a R5.
+
 ## 30/12/2026 — dev: R4 completa (EM REVISÃO)
 
 **Quem**: o Claude do VS Code, em `/loop 10m` (cron da sessão, a cada 10 min).

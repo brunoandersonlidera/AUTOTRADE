@@ -319,8 +319,9 @@ fn enviar(
                     fills_novos,
                 })
             } else {
-                // Ex.: EXPIRADA logo na resposta. A SPEC-003 não tem EM_ENVIO → EXPIRADA;
-                // a reconciliação confirma pela consulta.
+                // Com a R15, todo estado que a corretora devolve sai de EM_ENVIO direto
+                // (EXPIRADA e CANCELADA inclusive). Isto é defesa: um estado sem transição
+                // direta fica INCERTA e a reconciliação confirma pela consulta.
                 banco.transicionar(&did, EstadoOrdem::Incerta, agora)?;
                 Ok(ResultadoEmissao::Incerta {
                     decision_id: did,
