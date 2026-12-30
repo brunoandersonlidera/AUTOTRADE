@@ -19,7 +19,10 @@ sinais).
 no mesmo candle e alvo no gap obrigatórios na R3.D1; `zeroize` na R6; registrar na SPEC-002 as
 diferenças de validação da config (R1.D2).
 
-**Próxima ação**: aguardar as revisões R2.D1 e R2.D2; com a R2 APROVADA, começar a R3.D1 (crate
+**Ajuste**: R2.D2 voltou como AJUSTAR (empate não coberto); feito em `2fa0f4f` (R2.D3: 3 testes de
+empate que pegam as duas mutações do revisor, SPEC-001 R8/R9, SPEC-005 com `Result`).
+
+**Próxima ação**: aguardar a revisão R2.D3; com a R2 APROVADA, começar a R3.D1 (crate
 `autotrade-backtest`).
 
 ## 29/12/2026 — dev: R0.D4 e R1 (EM REVISÃO)
