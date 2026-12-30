@@ -17,7 +17,7 @@ nasce em Rust. Arquitetura: [SPEC-005](../specs/SPEC-005-arquitetura-rust.md) e
 | R6 | Adaptador Binance Spot (sem rede nos testes) | **A** | **APROVADO** | R6.D1, R6.D2, R6.D3 APROVADO (pendência p/ R7: stream de dados do usuário antes do REST) |
 | R7 | Motor ao vivo: paper, fills, conciliação, CLI `paper`/`real` | **A** / D | **APROVADO** | R7.D1, R7.D2, R7.D4 APROVADO · R7.D3 AJUSTAR → R7.D5 APROVADO · decisão do stop recusado e valor do orçamento: **com o dono** |
 | R7b | Leitura contínua de ordens e fills, liberação por venda manual, alerta de negócio repetido | **A** | **APROVADO** | R7b.D1 APROVADO · R7b.D2 AJUSTAR → R7b.D3 APROVADO · stream fora da R7b |
-| R8 | Futuros USDⓈ-M | — | **EM ANDAMENTO** (D1 e D2 aprovados; D3 motor a seguir) | R8.D1, R8.D2 APROVADO · ordem: D3 motor contra a falsa · D4 adaptador USDⓈ-M · D5 CLI/paper/importação/`--perfil-ao-vivo` · valores de `[futuros.risco]`, `[futuros.orcamento]` e teto de alavancagem: **com o dono** |
+| R8 | Futuros USDⓈ-M | — | **EM REVISÃO** | R8.D1, R8.D2 APROVADO · R8.D3 EM REVISÃO ([entrega](entregas/R8.D3.md)) · ordem: D3 motor contra a falsa · D4 adaptador USDⓈ-M · D5 CLI/paper/importação/`--perfil-ao-vivo` · valores de `[futuros.risco]`, `[futuros.orcamento]` e teto de alavancagem: **com o dono** |
 | R9 | Fechamento e documentação | — | aguardando R8 | — |
 | W0–W6 | Web3: leitura, operação on-chain e transferências (SPEC-006, proposta) | — | aguardando R7; uso decidido, falta confirmar redes e regras de transferência | — |
 | G0 | Publicar no GitHub (público, MIT) | — | **APROVADO** (publicado em main bffdc7e, origin HTTPS) | G0.D1 APROVADO |
