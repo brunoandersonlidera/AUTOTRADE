@@ -830,6 +830,30 @@ fn cancelamento_incerto_recusado_ou_limitado_nao_se_repete() {
         );
         assert_eq!(f.chamadas(Metodo::CancelarOrdem), 1);
     }
+    // Limite de taxa: nada enviado, e nenhuma tentativa nova.
+    let mut b = Banco::em_memoria().unwrap();
+    let f = falsa();
+    let s = stop_aberto(&mut b, &f);
+    f.programar_cancelamento(Cancelamento::LimiteTaxa {
+        tentar_apos: Duration::from_secs(30),
+    });
+    assert_eq!(
+        cancelar(&mut b, &f, "binance", &s, t(5)).unwrap(),
+        ResultadoCancelamento::NaoEnviada {
+            tentar_apos: Duration::from_secs(30)
+        }
+    );
+    let tc = b.tentativa_cancelamento(&s).unwrap().unwrap();
+    assert_eq!(tc.resultado, Some(ResultadoEnvio::LimiteTaxa));
+    assert_eq!(
+        b.intencao(&s).unwrap().unwrap().intencao.estado(),
+        EstadoOrdem::Aberta
+    );
+    assert_eq!(
+        cancelar(&mut b, &f, "binance", &s, t(6)).unwrap(),
+        ResultadoCancelamento::JaTentado
+    );
+    assert_eq!(f.chamadas(Metodo::CancelarOrdem), 1);
     // Recusa da corretora (a ordem já não está viva lá).
     let mut b = Banco::em_memoria().unwrap();
     let f = falsa();

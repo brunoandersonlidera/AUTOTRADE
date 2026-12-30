@@ -72,6 +72,8 @@ pub enum Cancelamento {
     CancelarETimeout,
     /// Não chega à corretora (`ResultadoDesconhecido`); a ordem continua como estava.
     Timeout,
+    /// 429: nada muda na corretora.
+    LimiteTaxa { tentar_apos: Duration },
 }
 
 /// Métodos contados.
@@ -932,6 +934,9 @@ impl Exchange for ExchangeFalsa {
                 "timeout ao conectar".to_owned(),
             ));
         }
+        if let Cancelamento::LimiteTaxa { tentar_apos } = modo {
+            return Err(ErroEnvio::LimiteTaxa { tentar_apos });
+        }
         let i = e
             .indice_ordem(simbolo, client_order_id)
             .filter(|&i| e.ordens[i].estado.viva())
@@ -1399,8 +1404,16 @@ mod testes {
             disparo: d("48000"),
         };
         f.criar_ordem(&p).unwrap();
-        f.programar_cancelamento(Cancelamento::Timeout)
-            .programar_cancelamento(Cancelamento::CancelarETimeout);
+        f.programar_cancelamento(Cancelamento::LimiteTaxa {
+            tentar_apos: Duration::from_secs(7),
+        })
+        .programar_cancelamento(Cancelamento::Timeout)
+        .programar_cancelamento(Cancelamento::CancelarETimeout);
+        assert!(matches!(
+            f.cancelar_ordem(&btc(), &cid("s1")),
+            Err(ErroEnvio::LimiteTaxa { tentar_apos }) if tentar_apos == Duration::from_secs(7)
+        ));
+        assert_eq!(f.ordens()[0].estado, EstadoRemoto::Aberta);
         assert!(matches!(
             f.cancelar_ordem(&btc(), &cid("s1")),
             Err(ErroEnvio::ResultadoDesconhecido(_))
@@ -1411,7 +1424,7 @@ mod testes {
             Err(ErroEnvio::ResultadoDesconhecido(_))
         ));
         assert_eq!(f.ordens()[0].estado, EstadoRemoto::Cancelada);
-        assert_eq!(f.chamadas(Metodo::CancelarOrdem), 2);
+        assert_eq!(f.chamadas(Metodo::CancelarOrdem), 3);
         assert!(matches!(
             f.cancelar_ordem(&btc(), &cid("nao-existe")),
             Err(ErroEnvio::Rejeitada {
