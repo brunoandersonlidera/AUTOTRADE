@@ -1,0 +1,16 @@
+[
+  { "symbol": "SOLUSDT", "lastPrice": "150.00", "quoteVolume": "500.00" },
+  { "symbol": "USDCUSDT", "lastPrice": "1.0000", "quoteVolume": "99999999.00" },
+  { "symbol": "BTCUSDT", "lastPrice": "90000.00", "quoteVolume": "900.5" },
+  { "symbol": "BTCUPUSDT", "lastPrice": "1.00", "quoteVolume": "88888888.00" },
+  { "symbol": "ETHBEARUSDT", "lastPrice": "1.00", "quoteVolume": "77777777.00" },
+  { "symbol": "ETHBTC", "lastPrice": "0.035", "quoteVolume": "66666666.00" },
+  { "symbol": "LUNAUSDT", "lastPrice": "0.10", "quoteVolume": "55555555.00" },
+  { "symbol": "MARGUSDT", "lastPrice": "2.00", "quoteVolume": "44444444.00" },
+  { "symbol": "ÇAFÉUSDT", "lastPrice": "3.00", "quoteVolume": "33333333.00" },
+  { "symbol": "ETHUSDT", "lastPrice": "3000.00", "quoteVolume": "500" },
+  { "symbol": "ADAUSDT", "lastPrice": "0.50", "quoteVolume": "100.0" },
+  { "symbol": "UPUSDT", "lastPrice": "0.10", "quoteVolume": "50" },
+  { "symbol": "XRPUSDT", "lastPrice": "0.60" },
+  { "symbol": "NAOLISTADOUSDT", "lastPrice": "1.00", "quoteVolume": "22222222.00" }
+]
