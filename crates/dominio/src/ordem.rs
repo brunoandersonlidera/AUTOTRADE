@@ -76,7 +76,8 @@ impl EstadoOrdem {
         )
     }
 
-    /// Tabela de transições permitidas da SPEC-003 (lista em texto, seção "Estados locais").
+    /// Tabela de transições permitidas da SPEC-003 (lista em texto, seção "Estados locais", e
+    /// R13 para a saída de `EM_CONCILIACAO`).
     /// Só mudanças de estado; a repetição do mesmo estado é tratada em [`EstadoOrdem::validar`].
     pub fn pode_ir_para(self, para: EstadoOrdem) -> bool {
         use EstadoOrdem::*;
@@ -90,6 +91,12 @@ impl EstadoOrdem {
                 )
                 | (Aberta, Parcial | Preenchida | Cancelada | Expirada)
                 | (Parcial, Preenchida | Cancelada | Expirada)
+                // R13: encontrar a ordem é prova; REJEITADA só por comando do operador, que
+                // o reconciliador exige (o domínio só diz que a transição existe).
+                | (
+                    EmConciliacao,
+                    Aberta | Parcial | Preenchida | Cancelada | Expirada | Rejeitada
+                )
         )
     }
 
@@ -255,6 +262,14 @@ impl Intencao {
         })
     }
 
+    /// Reconstrói uma intenção já persistida, no estado gravado (armazenamento, R4.D2). As
+    /// mesmas validações de [`Intencao::nova`] valem.
+    pub fn restaurar(n: NovaIntencao, estado: EstadoOrdem) -> Result<Self, ErroDominio> {
+        let mut i = Intencao::nova(n)?;
+        i.estado = estado;
+        Ok(i)
+    }
+
     /// Aplica uma transição. Em erro, o estado não muda.
     pub fn transicionar(&mut self, para: EstadoOrdem) -> Result<Transicao, ErroDominio> {
         let t = self.estado.validar(para)?;
@@ -330,7 +345,16 @@ mod testes {
         (Parcial, Cancelada),
     ];
     // (Parcial, Expirada) também está no texto da SPEC-003 ("ABERTA/PARCIAL → ... EXPIRADA").
-    const VALIDAS_EXTRA: [(EstadoOrdem, EstadoOrdem); 1] = [(Parcial, Expirada)];
+    // EM_CONCILIACAO → ...: SPEC-003 R13 (R4.D1).
+    const VALIDAS_EXTRA: [(EstadoOrdem, EstadoOrdem); 7] = [
+        (Parcial, Expirada),
+        (EmConciliacao, Aberta),
+        (EmConciliacao, Parcial),
+        (EmConciliacao, Preenchida),
+        (EmConciliacao, Cancelada),
+        (EmConciliacao, Expirada),
+        (EmConciliacao, Rejeitada),
+    ];
 
     fn e_valida(de: EstadoOrdem, para: EstadoOrdem) -> bool {
         VALIDAS.contains(&(de, para)) || VALIDAS_EXTRA.contains(&(de, para))
@@ -359,7 +383,7 @@ mod testes {
                 }
             }
         }
-        assert_eq!(rejeitadas, 100 - 18);
+        assert_eq!(rejeitadas, 100 - 24);
     }
 
     #[test]
@@ -379,7 +403,13 @@ mod testes {
             ),
             (Cancelada, Parcial, "fill reabrindo ordem cancelada"),
             (EmEnvio, Preparada, "voltar para trás"),
-            (EmConciliacao, EmEnvio, "reenviar a partir da conciliação"),
+            (
+                EmConciliacao,
+                EmEnvio,
+                "reenviar a partir da conciliação (R13)",
+            ),
+            (EmConciliacao, Incerta, "voltar da conciliação para INCERTA"),
+            (EmConciliacao, Preparada, "recriar a partir da conciliação"),
             (Expirada, Cancelada, "terminal para terminal"),
         ];
         for (de, para, motivo) in casos {
@@ -480,6 +510,54 @@ mod testes {
         assert_eq!(i.transicionar(Preenchida).unwrap(), Transicao::SemMudanca);
         assert!(i.transicionar(Aberta).is_err());
         assert_eq!(i.estado(), Preenchida);
+    }
+
+    #[test]
+    fn em_conciliacao_sai_para_o_estado_encontrado_r13() {
+        for para in [Aberta, Parcial, Preenchida, Cancelada, Expirada, Rejeitada] {
+            assert!(EmConciliacao.pode_ir_para(para), "{para}");
+        }
+        assert!(EmConciliacao.validar(EmEnvio).is_err());
+        assert_eq!(
+            EmConciliacao.validar(EmConciliacao).unwrap(),
+            Transicao::SemMudanca
+        );
+        let mut i = nova(Mercado::Spot, TipoOrdem::Mercado, false, "0.01").unwrap();
+        for e in [EmEnvio, Incerta, EmConciliacao, Preenchida] {
+            i.transicionar(e).unwrap();
+        }
+        assert_eq!(i.estado(), Preenchida);
+    }
+
+    #[test]
+    fn restaurar_mantem_estado_e_valida() {
+        let base = nova(Mercado::Spot, TipoOrdem::Mercado, false, "0.01").unwrap();
+        let n = NovaIntencao {
+            decision_id: base.decision_id().clone(),
+            client_order_id: base.client_order_id().clone(),
+            ambiente: base.ambiente(),
+            conta: base.conta().to_owned(),
+            mercado: base.mercado(),
+            simbolo: base.simbolo().clone(),
+            lado: base.lado(),
+            tipo: base.tipo(),
+            qtd: base.qtd(),
+            reduzir_apenas: false,
+            versao_politica: base.versao_politica().to_owned(),
+            criada_em: base.criada_em(),
+        };
+        let r = Intencao::restaurar(n.clone(), Incerta).unwrap();
+        assert_eq!(r.estado(), Incerta);
+        assert!(
+            Intencao::restaurar(
+                NovaIntencao {
+                    qtd: Decimal::ZERO,
+                    ..n
+                },
+                Incerta
+            )
+            .is_err()
+        );
     }
 
     #[test]
