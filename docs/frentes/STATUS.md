@@ -21,7 +21,7 @@ nasce em Rust. Arquitetura: [SPEC-005](../specs/SPEC-005-arquitetura-rust.md) e
 | R9 | Fechamento e documentação | — | aguardando R8 | — |
 | W0–W6 | Web3: leitura, operação on-chain e transferências (SPEC-006, proposta) | — | aguardando R7; uso decidido, falta confirmar redes e regras de transferência | — |
 | G0 | Publicar no GitHub (público, MIT) | — | **APROVADO** (publicado em main bffdc7e, origin HTTPS) | G0.D1 APROVADO |
-| D1 | Reorganizar `docs/` (architecture, decisions, specs, runbooks, roteiros, security, privacy, evidence, research, inputs, ux) | — | **A FAZER** (pedido do dono; script pronto e testado pelo revisor) | ver [revisoes/PEDIDO-D1-estrutura-docs.md](revisoes/PEDIDO-D1-estrutura-docs.md) |
+| D1 | Reorganizar `docs/` (architecture, decisions, specs, runbooks, roteiros, security, privacy, evidence, research, inputs, ux) | — | **EM REVISÃO** (script rodado: 16 movidos, "links ok", 2ª execução "nada a mover"; 406 testes, pytest 10, cenários OK) | ver [revisoes/PEDIDO-D1-estrutura-docs.md](revisoes/PEDIDO-D1-estrutura-docs.md) |
 
 Estados: A FAZER · EM ANDAMENTO · EM REVISÃO · AJUSTAR · APROVADO.
 O dev muda para EM ANDAMENTO / EM REVISÃO; só o revisor marca APROVADO ou AJUSTAR.
