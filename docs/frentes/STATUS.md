@@ -12,7 +12,7 @@ nasce em Rust. Arquitetura: [SPEC-005](../../specs/SPEC-005-arquitetura-rust.md)
 | R1 | Domínio e configuração | base | **APROVADO** | R1.D1, R1.D2 APROVADO |
 | R2 | Indicadores e EMA Cross com paridade | base | **APROVADO** | R2.D1 APROVADO · R2.D2 AJUSTAR → R2.D3 APROVADO |
 | R3 | Backtest e CLI `backtest` com paridade | base / C | **APROVADO** | R3.D1 AJUSTAR → R3.D4 APROVADO · R3.D2, R3.D3 APROVADO |
-| R4 | Exchange falsa, armazenamento SQLite e ciclo de ordens | **A** | **EM ANDAMENTO** (R4.D1 entregue; D2–D4 a seguir) | R4.D1 EM REVISÃO |
+| R4 | Exchange falsa, armazenamento SQLite e ciclo de ordens | **A** | **EM ANDAMENTO** (R4.D1 e R4.D2 entregues; D3–D4 a seguir) | R4.D1, R4.D2 EM REVISÃO |
 | R5 | Risco e reserva transacional | **A** | aguardando R4 | — |
 | R6 | Adaptador Binance Spot (sem rede nos testes) | **A** | aguardando R5 | — |
 | R7 | Motor ao vivo: paper, fills, conciliação, CLI `paper`/`real` | **A** / D | aguardando R6 | — |
