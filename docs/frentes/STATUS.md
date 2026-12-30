@@ -15,7 +15,7 @@ nasce em Rust. Arquitetura: [SPEC-005](../../specs/SPEC-005-arquitetura-rust.md)
 | R4 | Exchange falsa, armazenamento SQLite e ciclo de ordens | **A** | **APROVADO** | R4.D1–R4.D3 APROVADO · R4.D4 AJUSTAR → R4.D5 APROVADO |
 | R5 | Risco e reserva transacional | **A** | **APROVADO** | R5.D1, R5.D3 APROVADO · R5.D2/R5.D4 AJUSTAR → R5.D5 APROVADO |
 | R6 | Adaptador Binance Spot (sem rede nos testes) | **A** | **APROVADO** | R6.D1, R6.D2, R6.D3 APROVADO (pendência p/ R7: stream de dados do usuário antes do REST) |
-| R7 | Motor ao vivo: paper, fills, conciliação, CLI `paper`/`real` | **A** / D | **AJUSTAR** (falta só o teste da R7.D3) | R7.D1, R7.D2, R7.D4 APROVADO · R7.D3 AJUSTAR (teste de que `real` demo fala só com `rest_demo` e `paper` só com dados públicos da produção) · decisão do stop recusado: **com o dono** |
+| R7 | Motor ao vivo: paper, fills, conciliação, CLI `paper`/`real` | **A** / D | **EM REVISÃO** (ajuste da R7.D3 entregue na R7.D5) | R7.D1, R7.D2, R7.D4 APROVADO · R7.D3 AJUSTAR → R7.D5 EM REVISÃO (testes de que `real` demo fala só com `rest_demo`, confirmado só com `rest_producao`, e `paper` só com dados públicos da produção) · decisão do stop recusado: **com o dono** |
 | R7b | Leitura contínua de ordens e fills, liberação por venda manual, alerta de negócio repetido | **A** | A FAZER (pré-requisito do modo produção; não bloqueia paper e demo) | decidido na revisão R7.D3 |
 | R8 | Futuros USDⓈ-M | — | aguardando R7 | — |
 | R9 | Fechamento e documentação | — | aguardando R8 | — |
