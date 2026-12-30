@@ -54,6 +54,14 @@ dependencies = [
 [[package]]
 name = "autotrade-estrategia"
 version = "0.1.0"
+dependencies = [
+ "autotrade-dominio",
+ "autotrade-indicadores",
+ "chrono",
+ "csv",
+ "proptest",
+ "thiserror",
+]
 
 [[package]]
 name = "autotrade-exchange"

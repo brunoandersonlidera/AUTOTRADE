@@ -11,3 +11,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+autotrade-dominio.workspace = true
+autotrade-indicadores.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+csv.workspace = true
+proptest.workspace = true
+chrono.workspace = true
