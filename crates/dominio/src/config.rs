@@ -310,16 +310,22 @@ impl Default for ConfigReconciliacao {
     }
 }
 
-/// Endereços REST da Binance Spot por ambiente e janela de recepção dos pedidos assinados.
-/// Não existe no `config.yaml` da referência (o ccxt escolhia sozinho). Valores da
+/// Endereços REST da Binance por ambiente e janela de recepção dos pedidos assinados.
+/// Não existe no `config.yaml` da referência (o ccxt escolhia sozinho). Valores do spot da
 /// documentação oficial conferida em 30/12/2026: produção `https://api.binance.com`, conta
 /// demo `https://demo-api.binance.com`; `recvWindow` padrão 5000 ms, máximo 60000.
-/// Qual dos dois vale é decidido por `testnet` ([`Config::ambiente`]).
+/// Futuros USDⓈ-M (R8.D4): produção `https://fapi.binance.com` e demo
+/// `https://demo-fapi.binance.com`, **a conferir pelo dono ou pelo revisor** (o dev não abre a
+/// documentação da Binance).
+/// Qual endereço vale é decidido por `testnet` ([`Config::ambiente`]); nenhum endereço de demo
+/// pode ser igual a um de produção.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ConfigBinance {
     pub rest_producao: String,
     pub rest_demo: String,
+    pub rest_futuros_producao: String,
+    pub rest_futuros_demo: String,
     pub recv_window_ms: u32,
 }
 
@@ -328,6 +334,8 @@ impl Default for ConfigBinance {
         ConfigBinance {
             rest_producao: "https://api.binance.com".to_owned(),
             rest_demo: "https://demo-api.binance.com".to_owned(),
+            rest_futuros_producao: "https://fapi.binance.com".to_owned(),
+            rest_futuros_demo: "https://demo-fapi.binance.com".to_owned(),
             recv_window_ms: 5000,
         }
     }
@@ -337,7 +345,7 @@ impl Default for ConfigBinance {
 pub const RECV_WINDOW_MAXIMO_MS: u32 = 60_000;
 
 impl ConfigBinance {
-    /// Base REST do ambiente.
+    /// Base REST do spot no ambiente.
     pub fn rest(&self, ambiente: Ambiente) -> &str {
         match ambiente {
             Ambiente::Demo => &self.rest_demo,
@@ -345,10 +353,20 @@ impl ConfigBinance {
         }
     }
 
+    /// Base REST de futuros USDⓈ-M no ambiente (R8.D4).
+    pub fn rest_futuros(&self, ambiente: Ambiente) -> &str {
+        match ambiente {
+            Ambiente::Demo => &self.rest_futuros_demo,
+            Ambiente::Producao => &self.rest_futuros_producao,
+        }
+    }
+
     fn validar(&self) -> Result<(), ErroDominio> {
         for (nome, url) in [
             ("binance.rest_producao", &self.rest_producao),
             ("binance.rest_demo", &self.rest_demo),
+            ("binance.rest_futuros_producao", &self.rest_futuros_producao),
+            ("binance.rest_futuros_demo", &self.rest_futuros_demo),
         ] {
             let resto = url.strip_prefix("https://").unwrap_or_default();
             let host_ok = !resto.is_empty()
@@ -362,10 +380,21 @@ impl ConfigBinance {
                 )));
             }
         }
-        if self.rest_producao.trim_end_matches('/') == self.rest_demo.trim_end_matches('/') {
-            return Err(erro(
-                "binance.rest_demo não pode ser igual a binance.rest_producao",
-            ));
+        // A trava de ambiente: a demo nunca pode cair num endereço de produção.
+        for (nome_demo, demo) in [
+            ("binance.rest_demo", &self.rest_demo),
+            ("binance.rest_futuros_demo", &self.rest_futuros_demo),
+        ] {
+            for (nome_prod, prod) in [
+                ("binance.rest_producao", &self.rest_producao),
+                ("binance.rest_futuros_producao", &self.rest_futuros_producao),
+            ] {
+                if demo.trim_end_matches('/') == prod.trim_end_matches('/') {
+                    return Err(erro(format!(
+                        "{nome_demo} não pode ser igual a {nome_prod}"
+                    )));
+                }
+            }
         }
         if !(1..=RECV_WINDOW_MAXIMO_MS).contains(&self.recv_window_ms) {
             return Err(erro(format!(
@@ -1002,6 +1031,28 @@ mod testes {
     }
 
     #[test]
+    fn binance_futuros_tem_endereco_proprio_por_ambiente() {
+        let c = Config::default();
+        assert_eq!(
+            c.binance.rest_futuros(Ambiente::Demo),
+            "https://demo-fapi.binance.com"
+        );
+        assert_eq!(
+            c.binance.rest_futuros(Ambiente::Producao),
+            "https://fapi.binance.com"
+        );
+        let c = com("[binance]\nrest_futuros_demo = \"https://futuros.exemplo/\"").unwrap();
+        assert_eq!(
+            c.binance.rest_futuros(Ambiente::Demo),
+            "https://futuros.exemplo/"
+        );
+        assert_eq!(
+            c.binance.rest(Ambiente::Demo),
+            "https://demo-api.binance.com"
+        );
+    }
+
+    #[test]
     fn binance_recusa_endereco_ou_janela_invalidos() {
         for t in [
             "rest_demo = \"http://demo-api.binance.com\"",
@@ -1010,6 +1061,11 @@ mod testes {
             "rest_demo = \"https://demo-api.binance.com/api\"",
             "rest_demo = \"https://demo-api.binance.com?x=1\"",
             "rest_producao = \"https://api.binance.com/\"\nrest_demo = \"https://api.binance.com\"",
+            "rest_futuros_demo = \"http://demo-fapi.binance.com\"",
+            "rest_futuros_producao = \"https://fapi.binance.com/fapi\"",
+            "rest_futuros_demo = \"https://fapi.binance.com/\"",
+            "rest_futuros_demo = \"https://api.binance.com\"",
+            "rest_demo = \"https://fapi.binance.com\"",
             "recv_window_ms = 0",
             "recv_window_ms = 60001",
         ] {

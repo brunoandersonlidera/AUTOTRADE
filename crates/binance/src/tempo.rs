@@ -1,5 +1,6 @@
 //! Relógio do servidor: `GET /api/v3/time` (peso 1, resposta `{"serverTime": ms}`; conferido
-//! em 30/12/2026).
+//! em 30/12/2026). No cliente de futuros, `GET /fapi/v1/time`, com a mesma resposta (R8.D4, a
+//! conferir).
 //!
 //! A Binance aceita um pedido assinado se `timestamp < serverTime + 1 s` e
 //! `serverTime − timestamp ≤ recvWindow`. O cliente mede o deslocamento (servidor − local) uma
@@ -21,7 +22,7 @@ impl ClienteBinance {
     /// local o meio da ida e volta.
     pub fn sincronizar_relogio(&self) -> Result<i64, ErroBinance> {
         let antes = self.agora().timestamp_millis();
-        let t: Tempo = self.get("/api/v3/time", &[])?;
+        let t: Tempo = self.get(self.produto().caminho_tempo(), &[])?;
         let depois = self.agora().timestamp_millis();
         if t.server_time <= 0 {
             return Err(ErroBinance::RespostaInvalida(format!(

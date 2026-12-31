@@ -973,6 +973,7 @@ fn recv_window_e_ambiente_da_configuracao_vao_no_pedido_e_nos_fills() {
         rest_producao: c.servidor.uri(),
         rest_demo: "https://demo-api.binance.com".to_owned(),
         recv_window_ms: 60_000,
+        ..ConfigBinance::default()
     };
     let agora = Arc::clone(&c.agora);
     let cli = ClienteBinance::para_ambiente(&cfg, Ambiente::Producao)

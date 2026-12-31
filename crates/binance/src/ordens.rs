@@ -128,7 +128,7 @@ enum CampoId {
     Original,
 }
 
-fn estado(s: &str) -> Option<EstadoRemoto> {
+pub(crate) fn estado(s: &str) -> Option<EstadoRemoto> {
     Some(match s {
         "NEW" | "PENDING_NEW" | "PENDING_CANCEL" => EstadoRemoto::Aberta,
         "PARTIALLY_FILLED" => EstadoRemoto::Parcial,
@@ -140,7 +140,7 @@ fn estado(s: &str) -> Option<EstadoRemoto> {
     })
 }
 
-fn lado(s: &str) -> Option<LadoOrdem> {
+pub(crate) fn lado(s: &str) -> Option<LadoOrdem> {
     match s {
         "BUY" => Some(LadoOrdem::Compra),
         "SELL" => Some(LadoOrdem::Venda),
@@ -148,14 +148,14 @@ fn lado(s: &str) -> Option<LadoOrdem> {
     }
 }
 
-fn lado_binance(l: LadoOrdem) -> &'static str {
+pub(crate) fn lado_binance(l: LadoOrdem) -> &'static str {
     match l {
         LadoOrdem::Compra => "BUY",
         LadoOrdem::Venda => "SELL",
     }
 }
 
-fn decimal(s: &str, campo: &str) -> Result<Decimal, String> {
+pub(crate) fn decimal(s: &str, campo: &str) -> Result<Decimal, String> {
     s.parse::<Decimal>()
         .ok()
         .filter(|d| *d >= Decimal::ZERO)

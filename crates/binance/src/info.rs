@@ -100,29 +100,8 @@ impl InfoSimbolo {
             .preco
             .as_ref()
             .ok_or_else(|| invalida("sem PRICE_FILTER"))?;
-        let (mut minimo, mut maximo, mut passo) = (lote.minimo, lote.maximo, lote.passo);
-        if let Some(m) = &self.filtros.lote_mercado {
-            minimo = minimo.max(m.minimo);
-            maximo = match (maximo.is_zero(), m.maximo.is_zero()) {
-                (true, _) => m.maximo,
-                (false, true) => maximo,
-                (false, false) => maximo.min(m.maximo),
-            };
-            passo = match (passo.is_zero(), m.passo.is_zero()) {
-                (true, _) => m.passo,
-                (false, true) => passo,
-                (false, false) => {
-                    let (fino, grosso) = (passo.min(m.passo), passo.max(m.passo));
-                    if !(grosso % fino).is_zero() {
-                        return Err(invalida(&format!(
-                            "passos incompatíveis: LOT_SIZE {passo}, MARKET_LOT_SIZE {}",
-                            m.passo
-                        )));
-                    }
-                    grosso
-                }
-            };
-        }
+        let (minimo, maximo, passo) =
+            lote_combinado(&self.nome, lote, self.filtros.lote_mercado.as_ref())?;
         let nocional_minimo = [
             self.filtros
                 .nocional
@@ -180,6 +159,40 @@ impl InfoSimbolo {
         }
         None
     }
+}
+
+/// `LOT_SIZE` e, se houver, `MARKET_LOT_SIZE` ao mesmo tempo (mínimo, máximo, passo): o maior
+/// mínimo, o menor máximo e o passo mais grosso, com zero desligando a regra. Passos em que um
+/// não é múltiplo do outro: recusa. Vale para o spot e para futuros (R8.D4).
+pub(crate) fn lote_combinado(
+    nome: &str,
+    lote: &FiltroLote,
+    mercado: Option<&FiltroLote>,
+) -> Result<(Decimal, Decimal, Decimal), ErroBinance> {
+    let (mut minimo, mut maximo, mut passo) = (lote.minimo, lote.maximo, lote.passo);
+    if let Some(m) = mercado {
+        minimo = minimo.max(m.minimo);
+        maximo = match (maximo.is_zero(), m.maximo.is_zero()) {
+            (true, _) => m.maximo,
+            (false, true) => maximo,
+            (false, false) => maximo.min(m.maximo),
+        };
+        passo = match (passo.is_zero(), m.passo.is_zero()) {
+            (true, _) => m.passo,
+            (false, true) => passo,
+            (false, false) => {
+                let (fino, grosso) = (passo.min(m.passo), passo.max(m.passo));
+                if !(grosso % fino).is_zero() {
+                    return Err(ErroBinance::RespostaInvalida(format!(
+                        "{nome} passos incompatíveis: LOT_SIZE {passo}, MARKET_LOT_SIZE {}",
+                        m.passo
+                    )));
+                }
+                grosso
+            }
+        };
+    }
+    Ok((minimo, maximo, passo))
 }
 
 /// Todos os pares da resposta, e os nomes que não viraram [`Simbolo`] (ativo com caractere
@@ -326,7 +339,7 @@ fn converter(simbolo: Simbolo, s: SimboloBruto) -> Result<InfoSimbolo, ErroBinan
     })
 }
 
-fn dec(m: &Map<String, Value>, campo: &str) -> Result<Decimal, String> {
+pub(crate) fn dec(m: &Map<String, Value>, campo: &str) -> Result<Decimal, String> {
     let v = m.get(campo).ok_or_else(|| format!("sem {campo}"))?;
     v.as_str()
         .and_then(|s| s.parse::<Decimal>().ok())

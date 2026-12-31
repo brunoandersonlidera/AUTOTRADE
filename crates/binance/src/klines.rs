@@ -1,4 +1,5 @@
-//! `GET /api/v3/klines` (peso 2; `limit` padrão 500, máximo 1000; conferido em 30/12/2026).
+//! `GET /api/v3/klines` (peso 2; `limit` padrão 500, máximo 1000; conferido em 30/12/2026). No
+//! cliente de futuros, `GET /fapi/v1/klines`, com as mesmas linhas (R8.D4, a conferir).
 //!
 //! Cada linha tem 12 posições; só 0 (abertura, ms), 6 (fechamento, ms) e 8 (negócios) são
 //! números, o resto vem em texto. Usamos 0–6. O fechamento é `abertura + intervalo − 1 ms`
@@ -31,7 +32,7 @@ impl ClienteBinance {
         }
         let pedir = (limite + 1).min(LIMITE_MAXIMO);
         let linhas: Vec<Vec<Value>> = self.get(
-            "/api/v3/klines",
+            self.produto().caminho_klines(),
             &[
                 ("symbol", nome_binance(simbolo)),
                 ("interval", timeframe.como_str().to_owned()),

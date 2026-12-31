@@ -464,6 +464,34 @@ fn stop_recusado_alerta_a_cada_ciclo_e_a_vigia_local_fecha_pela_marcacao() {
     assert_eq!(f.chamadas(Metodo::CancelarOrdem), 0);
 }
 
+/// Caso G8 da revisão do R8.D3: a corretora aceita o stop, mas ele já vem `EXPIRADA`. Não conta
+/// como protegido nem no ciclo do envio; o alerta sai ali e de novo no ciclo seguinte.
+#[test]
+fn stop_aceito_ja_expirado_alerta_no_proprio_ciclo_do_envio() {
+    let f = falsa("107");
+    f.programar(Comportamento::Aceitar)
+        .programar(Comportamento::AceitarExpirada);
+    let cfg = config();
+    let mut b = Banco::em_memoria().unwrap();
+    let r = ciclo(&cfg, &mut b, &f, depois(0));
+    assert!(aceita(&entrada(&r).2, EstadoOrdem::Preenchida));
+    assert!(aceita(&stops(&r)[0].2, EstadoOrdem::Expirada), "{r:?}");
+    assert!(
+        alertas(&r).iter().any(|a| a.contains("não aceito")),
+        "{:?}",
+        r.alertas
+    );
+
+    let r = ciclo(&cfg, &mut b, &f, depois(0) + Duration::minutes(10));
+    assert!(stops(&r).is_empty(), "nada é reenviado");
+    assert!(
+        alertas(&r).iter().any(|a| a.contains("sem stop aceito")),
+        "{:?}",
+        r.alertas
+    );
+    assert_eq!(f.chamadas(Metodo::CriarOrdem), 2);
+}
+
 #[test]
 fn a_vigia_local_usa_a_marcacao_e_nao_o_ultimo_preco() {
     let f = falsa("107");

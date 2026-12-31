@@ -1,4 +1,4 @@
-//! Adaptador REST da Binance (spot; futuros na R8).
+//! Adaptador REST da Binance: spot e futuros USDⓈ-M.
 //!
 //! Só este crate conhece HTTP (SPEC-005). A interface `Exchange` é síncrona: o cliente usa o
 //! `reqwest` bloqueante, que roda o próprio `tokio` por dentro.
@@ -32,10 +32,16 @@
 //! trading-endpoints, account-endpoints, enums, errors e demo-mode; as páginas de filtros,
 //! informação geral, erros, enums e demo diziam "Last modified on December 28, 2026").
 //!
+//! R8.D4 (futuros USDⓈ-M, em `futuros/`): [`ClienteFuturos`], com a interface `Exchange` sobre
+//! `/fapi`, pelo endereço `rest_futuros` do ambiente. Caminhos, campos e códigos de futuros
+//! **não** foram conferidos pelo dev na documentação (regra da revisão do R7b.D2): ficam a
+//! conferir pelo dono ou pelo revisor (lista na entrega R8.D4).
+//!
 //! Testes só com `wiremock` e respostas sintéticas. Nenhum teste chama a Binance.
 
 mod adaptador;
 mod assinatura;
+mod futuros;
 mod http;
 mod info;
 mod klines;
@@ -45,6 +51,7 @@ mod tempo;
 
 pub use adaptador::VALIDADE_INFO;
 pub use assinatura::assinar;
+pub use futuros::{ClienteFuturos, InfoFuturos, VENUE_FUTUROS};
 pub use http::{ClienteBinance, ErroBinance};
 pub use info::{Catalogo, FiltroLote, FiltroNocional, FiltroPreco, FiltrosSimbolo, InfoSimbolo};
 pub use ordens::VENUE;

@@ -83,6 +83,30 @@ impl From<ErroBinance> for ErroConsulta {
 
 type Relogio = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
+/// Qual API o cliente fala: muda só os caminhos públicos comuns (relógio e candles). O cliente
+/// de futuros ([`crate::ClienteFuturos`]) é o único que monta um com `Futuros`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Produto {
+    Spot,
+    Futuros,
+}
+
+impl Produto {
+    pub(crate) fn caminho_tempo(self) -> &'static str {
+        match self {
+            Produto::Spot => "/api/v3/time",
+            Produto::Futuros => "/fapi/v1/time",
+        }
+    }
+
+    pub(crate) fn caminho_klines(self) -> &'static str {
+        match self {
+            Produto::Spot => "/api/v3/klines",
+            Produto::Futuros => "/fapi/v1/klines",
+        }
+    }
+}
+
 /// Estado compartilhado entre os clones do cliente.
 #[derive(Debug, Default)]
 struct Estado {
@@ -107,12 +131,14 @@ pub struct ClienteBinance {
     ambiente: Ambiente,
     conta: String,
     recv_window_ms: u32,
+    produto: Produto,
 }
 
 impl std::fmt::Debug for ClienteBinance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClienteBinance")
             .field("base", &self.base)
+            .field("produto", &self.produto)
             .field("ambiente", &self.ambiente)
             .field("conta", &self.conta)
             .field("com_credenciais", &self.credenciais.is_some())
@@ -172,7 +198,30 @@ impl ClienteBinance {
             ambiente: Ambiente::Demo,
             conta: String::new(),
             recv_window_ms: RECV_WINDOW_PADRAO,
+            produto: Produto::Spot,
         })
+    }
+
+    /// Cliente de futuros sobre a base dada (só o [`crate::ClienteFuturos`] usa).
+    pub(crate) fn de_futuros(base: impl Into<String>) -> Result<Self, ErroBinance> {
+        let mut c = ClienteBinance::com_base(base)?;
+        c.produto = Produto::Futuros;
+        Ok(c)
+    }
+
+    /// Cliente de futuros do ambiente: `rest_futuros(ambiente)` e o `recvWindow` da config.
+    pub(crate) fn de_futuros_no_ambiente(
+        cfg: &ConfigBinance,
+        ambiente: Ambiente,
+    ) -> Result<Self, ErroBinance> {
+        let mut c = ClienteBinance::de_futuros(cfg.rest_futuros(ambiente))?;
+        c.ambiente = ambiente;
+        c.recv_window_ms = cfg.recv_window_ms;
+        Ok(c)
+    }
+
+    pub(crate) fn produto(&self) -> Produto {
+        self.produto
     }
 
     /// Cliente do ambiente, com a base e o `recvWindow` da configuração (`[binance]`). O
@@ -457,6 +506,16 @@ pub(crate) fn ler_envio<T: for<'de> Deserialize<'de>>(
     caminho: &str,
     r: Result<Resposta, Falha>,
 ) -> Result<T, ErroEnvio> {
+    ler_envio_com(caminho, r, &[COD_TIMEOUT])
+}
+
+/// [`ler_envio`] com a lista de códigos da Binance que deixam o resultado desconhecido (no spot,
+/// só o -1007; futuros acrescenta outros).
+pub(crate) fn ler_envio_com<T: for<'de> Deserialize<'de>>(
+    caminho: &str,
+    r: Result<Resposta, Falha>,
+    codigos_desconhecidos: &[i64],
+) -> Result<T, ErroEnvio> {
     let desconhecido = |m: String| ErroEnvio::ResultadoDesconhecido(format!("{caminho}: {m}"));
     let r = match r {
         Ok(r) => r,
@@ -483,7 +542,9 @@ pub(crate) fn ler_envio<T: for<'de> Deserialize<'de>>(
     let corpo = r.corpo.map_err(ErroEnvio::ResultadoDesconhecido)?;
     if !status.is_success() {
         return Err(match codigo_do_corpo(&corpo) {
-            Some(e) if e.code == COD_TIMEOUT => desconhecido(format!("código {}", e.code)),
+            Some(e) if codigos_desconhecidos.contains(&e.code) => {
+                desconhecido(format!("código {}", e.code))
+            }
             _ if status == StatusCode::CONFLICT => desconhecido("HTTP 409".to_owned()),
             Some(e) => ErroEnvio::Rejeitada {
                 codigo: e.code,

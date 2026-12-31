@@ -76,6 +76,11 @@ intervalo_segundos = 60
 # Só https://<host>, sem caminho. Conferido na documentação oficial em 30/12/2026.
 rest_producao = "https://api.binance.com"
 rest_demo = "https://demo-api.binance.com"
+# Futuros USDⓈ-M (R8.D4), com a mesma regra: testnet = true usa rest_futuros_demo. Endereços
+# ainda a conferir pelo dono ou pelo revisor. Nenhum endereço de demo pode ser igual a um de
+# produção.
+rest_futuros_producao = "https://fapi.binance.com"
+rest_futuros_demo = "https://demo-fapi.binance.com"
 # Janela, em ms, em que um pedido assinado ainda vale (padrão da Binance 5000; máximo 60000).
 recv_window_ms = 5000
 
